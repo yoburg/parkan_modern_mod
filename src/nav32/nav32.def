@@ -1,0 +1,3 @@
+LIBRARY NAV32
+EXPORTS
+    navCreateInstance @1

@@ -15,3 +15,4 @@ set(PARKAN_RUN_DIR "${CMAKE_SOURCE_DIR}/run" CACHE PATH "Папка рабоче
 
 add_subdirectory(src/winmm_proxy)
 add_subdirectory(src/ddraw_emu)
+add_subdirectory(src/nav32)
