@@ -58,7 +58,7 @@ struct FakeClipper {
 };
 
 struct FakeSurface {
-    const IDirectDrawSurface2Vtbl *lpVtbl; /* префикс совместим с IDirectDrawSurfaceVtbl */
+    const IDirectDrawSurface3Vtbl *lpVtbl; /* префикс совместим с IDirectDrawSurface/2/3 */
     LONG          ref;
     FakeDDState  *st;
     DDSURFACEDESC desc;
@@ -76,7 +76,7 @@ struct FakeSurface {
 
 static const IDirectDrawVtbl         g_dd1_vtbl;
 static const IDirectDraw2Vtbl        g_dd2_vtbl;
-static const IDirectDrawSurface2Vtbl g_surf_vtbl;
+static const IDirectDrawSurface3Vtbl g_surf_vtbl;
 static const IDirectDrawPaletteVtbl  g_pal_vtbl;
 static const IDirectDrawClipperVtbl  g_clip_vtbl;
 
@@ -337,7 +337,11 @@ static HRESULT WINAPI clip_GetClipList(IDirectDrawClipper *This, LPRECT rc, LPRG
     (void)rc;
     DWORD needed = sizeof(RGNDATAHEADER) + sizeof(RECT);
     if (!sz) return DDERR_INVALIDPARAMS;
-    if (!rgn || *sz < needed) {
+    if (!rgn) {
+        *sz = needed;
+        return DD_OK;
+    }
+    if (*sz < needed) {
         *sz = needed;
         return DDERR_REGIONTOOSMALL;
     }
@@ -420,12 +424,13 @@ static FakeSurface *create_surface_obj(FakeDDState *st, DWORD w, DWORD h, DWORD 
     return s;
 }
 
-static HRESULT WINAPI surf_QueryInterface(IDirectDrawSurface2 *This, REFIID riid, void **ppv)
+static HRESULT WINAPI surf_QueryInterface(IDirectDrawSurface3 *This, REFIID riid, void **ppv)
 {
     if (!ppv) return E_POINTER;
     if (IsEqualGUID(riid, &IID_IUnknown) ||
         IsEqualGUID(riid, &IID_IDirectDrawSurface) ||
-        IsEqualGUID(riid, &IID_IDirectDrawSurface2)) {
+        IsEqualGUID(riid, &IID_IDirectDrawSurface2) ||
+        IsEqualGUID(riid, &IID_IDirectDrawSurface3)) {
         *ppv = This;
         This->lpVtbl->AddRef(This);
         return S_OK;
@@ -445,7 +450,7 @@ static ULONG WINAPI surf_Release(IDirectDrawSurface2 *This)
     LONG r = InterlockedDecrement(&s->ref);
     if (r == 0) {
         if (s->backbuffer)
-            s->backbuffer->lpVtbl->Release((IDirectDrawSurface2 *)s->backbuffer);
+            s->backbuffer->lpVtbl->Release((IDirectDrawSurface3 *)s->backbuffer);
         if (s->palette)
             s->palette->lpVtbl->Release((IDirectDrawPalette *)s->palette);
         if (s->clipper)
@@ -552,7 +557,7 @@ static HRESULT WINAPI surf_EnumAttachedSurfaces(IDirectDrawSurface2 *This, LPVOI
     FakeSurface *s = (FakeSurface *)This;
     if (s->backbuffer && cb) {
         DDSURFACEDESC d = s->backbuffer->desc;
-        s->backbuffer->lpVtbl->AddRef((IDirectDrawSurface2 *)s->backbuffer);
+        s->backbuffer->lpVtbl->AddRef((IDirectDrawSurface3 *)s->backbuffer);
         cb((LPDIRECTDRAWSURFACE)s->backbuffer, &d, ctx);
     }
     return DD_OK;
@@ -582,7 +587,7 @@ static HRESULT WINAPI surf_GetAttachedSurface(IDirectDrawSurface2 *This, LPDDSCA
     if (!out) return DDERR_INVALIDPARAMS;
     if (s->backbuffer && (!caps || (caps->dwCaps & DDSCAPS_BACKBUFFER))) {
         *out = (LPDIRECTDRAWSURFACE2)s->backbuffer;
-        s->backbuffer->lpVtbl->AddRef(*out);
+        s->backbuffer->lpVtbl->AddRef((IDirectDrawSurface3 *)s->backbuffer);
         return DD_OK;
     }
     *out = NULL;
@@ -835,17 +840,24 @@ static HRESULT WINAPI surf_PageUnlock(IDirectDrawSurface2 *This, DWORD flags)
     return DD_OK;
 }
 
-static const IDirectDrawSurface2Vtbl g_surf_vtbl = {
-    surf_QueryInterface, surf_AddRef, surf_Release,
-    surf_AddAttachedSurface, surf_AddOverlayDirtyRect, surf_Blt, surf_BltBatch, surf_BltFast,
-    surf_DeleteAttachedSurface, surf_EnumAttachedSurfaces, surf_EnumOverlayZOrders,
-    surf_Flip, surf_GetAttachedSurface, surf_GetBltStatus, surf_GetCaps, surf_GetClipper,
-    surf_GetColorKey, surf_GetDC, surf_GetFlipStatus, surf_GetOverlayPosition,
-    surf_GetPalette, surf_GetPixelFormat, surf_GetSurfaceDesc, surf_Initialize,
-    surf_IsLost, surf_Lock, surf_ReleaseDC, surf_Restore,
-    surf_SetClipper, surf_SetColorKey, surf_SetOverlayPosition, surf_SetPalette,
-    surf_Unlock, surf_UpdateOverlay, surf_UpdateOverlayDisplay, surf_UpdateOverlayZOrder,
-    surf_GetDDInterface, surf_PageLock, surf_PageUnlock
+static HRESULT WINAPI surf_SetSurfaceDesc(IDirectDrawSurface3 *This, LPDDSURFACEDESC desc, DWORD flags)
+{
+    (void)This; (void)desc; (void)flags;
+    return DD_OK;
+}
+
+static const IDirectDrawSurface3Vtbl g_surf_vtbl = {
+    (void *)surf_QueryInterface, (void *)surf_AddRef, (void *)surf_Release,
+    (void *)surf_AddAttachedSurface, (void *)surf_AddOverlayDirtyRect, (void *)surf_Blt, (void *)surf_BltBatch, (void *)surf_BltFast,
+    (void *)surf_DeleteAttachedSurface, (void *)surf_EnumAttachedSurfaces, (void *)surf_EnumOverlayZOrders,
+    (void *)surf_Flip, (void *)surf_GetAttachedSurface, (void *)surf_GetBltStatus, (void *)surf_GetCaps, (void *)surf_GetClipper,
+    (void *)surf_GetColorKey, (void *)surf_GetDC, (void *)surf_GetFlipStatus, (void *)surf_GetOverlayPosition,
+    (void *)surf_GetPalette, (void *)surf_GetPixelFormat, (void *)surf_GetSurfaceDesc, (void *)surf_Initialize,
+    (void *)surf_IsLost, (void *)surf_Lock, (void *)surf_ReleaseDC, (void *)surf_Restore,
+    (void *)surf_SetClipper, (void *)surf_SetColorKey, (void *)surf_SetOverlayPosition, (void *)surf_SetPalette,
+    (void *)surf_Unlock, (void *)surf_UpdateOverlay, (void *)surf_UpdateOverlayDisplay, (void *)surf_UpdateOverlayZOrder,
+    (void *)surf_GetDDInterface, (void *)surf_PageLock, (void *)surf_PageUnlock,
+    surf_SetSurfaceDesc
 };
 
 /* ==================== Общая реализация IDirectDraw / IDirectDraw2 ==================== */
@@ -1072,7 +1084,7 @@ static HRESULT WINAPI dd_GetGDISurface(IDirectDraw *This, LPDIRECTDRAWSURFACE *o
     FakeDDState *st = ((FakeDD1 *)This)->st;
     if (!out) return DDERR_INVALIDPARAMS;
     *out = (LPDIRECTDRAWSURFACE)st->primary;
-    if (st->primary) st->primary->lpVtbl->AddRef((IDirectDrawSurface2 *)st->primary);
+    if (st->primary) st->primary->lpVtbl->AddRef((IDirectDrawSurface3 *)st->primary);
     return st->primary ? DD_OK : DDERR_NOTFOUND;
 }
 
