@@ -55,6 +55,8 @@ struct FakeClipper {
     const IDirectDrawClipperVtbl *lpVtbl;
     LONG ref;
     HWND hwnd;
+    RECT last_rc;
+    BOOL has_rc;
 };
 
 struct FakeSurface {
@@ -331,6 +333,26 @@ static ULONG WINAPI clip_Release(IDirectDrawClipper *This)
     return (ULONG)r;
 }
 
+static void clipper_calc_screen_rc(FakeClipper *c, RECT *out, DWORD *nrects)
+{
+    SetRectEmpty(out);
+    *nrects = 0;
+    if (c->hwnd && IsWindow(c->hwnd) && !IsIconic(c->hwnd)) {
+        RECT cr = {0};
+        if (GetClientRect(c->hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+            POINT tl = { cr.left, cr.top };
+            POINT br = { cr.right, cr.bottom };
+            ClientToScreen(c->hwnd, &tl);
+            ClientToScreen(c->hwnd, &br);
+            out->left = tl.x;
+            out->top = tl.y;
+            out->right = br.x;
+            out->bottom = br.y;
+            *nrects = 1;
+        }
+    }
+}
+
 static HRESULT WINAPI clip_GetClipList(IDirectDrawClipper *This, LPRECT rc, LPRGNDATA rgn, LPDWORD sz)
 {
     FakeClipper *c = (FakeClipper *)This;
@@ -347,20 +369,9 @@ static HRESULT WINAPI clip_GetClipList(IDirectDrawClipper *This, LPRECT rc, LPRG
     }
     RECT screen_rc = {0};
     DWORD nrects = 0;
-    if (c->hwnd && IsWindow(c->hwnd) && !IsIconic(c->hwnd)) {
-        RECT cr = {0};
-        if (GetClientRect(c->hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
-            POINT tl = { cr.left, cr.top };
-            POINT br = { cr.right, cr.bottom };
-            ClientToScreen(c->hwnd, &tl);
-            ClientToScreen(c->hwnd, &br);
-            screen_rc.left = tl.x;
-            screen_rc.top = tl.y;
-            screen_rc.right = br.x;
-            screen_rc.bottom = br.y;
-            nrects = 1;
-        }
-    }
+    clipper_calc_screen_rc(c, &screen_rc, &nrects);
+    c->last_rc = screen_rc;
+    c->has_rc = TRUE;
     rgn->rdh.dwSize = sizeof(RGNDATAHEADER);
     rgn->rdh.iType = RDH_RECTANGLES;
     rgn->rdh.nCount = nrects;
@@ -387,8 +398,13 @@ static HRESULT WINAPI clip_Initialize(IDirectDrawClipper *This, LPDIRECTDRAW dd,
 
 static HRESULT WINAPI clip_IsClipListChanged(IDirectDrawClipper *This, BOOL *changed)
 {
-    (void)This;
-    if (changed) *changed = FALSE;
+    FakeClipper *c = (FakeClipper *)This;
+    if (changed) {
+        RECT cur = {0};
+        DWORD n = 0;
+        clipper_calc_screen_rc(c, &cur, &n);
+        *changed = (!c->has_rc || !EqualRect(&cur, &c->last_rc));
+    }
     return DD_OK;
 }
 
@@ -723,9 +739,19 @@ static HRESULT WINAPI surf_Lock(IDirectDrawSurface2 *This, LPRECT rc, LPDDSURFAC
     *desc = s->desc;
     desc->dwSize = sz;
     desc->dwFlags |= DDSD_LPSURFACE | DDSD_PITCH;
+    DWORD bpp_bytes = s->desc.ddpfPixelFormat.dwRGBBitCount / 8;
     if (rc) {
-        DWORD bpp_bytes = s->desc.ddpfPixelFormat.dwRGBBitCount / 8;
         desc->lpSurface = s->pixels + rc->top * s->pitch + rc->left * bpp_bytes;
+    } else if (s->is_primary) {
+        /* NGI32 индексирует Primary->lpSurface в экранных координатах (ClientToScreen) */
+        BYTE *base = s->pixels;
+        HWND hwnd = (s->clipper && s->clipper->hwnd) ? s->clipper->hwnd : s->st->hwnd;
+        if (hwnd && IsWindow(hwnd)) {
+            POINT pt = {0, 0};
+            ClientToScreen(hwnd, &pt);
+            base -= (pt.y * (LONG)s->pitch) + (pt.x * (LONG)bpp_bytes);
+        }
+        desc->lpSurface = base;
     } else {
         desc->lpSurface = s->pixels;
     }
