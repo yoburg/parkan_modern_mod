@@ -1237,11 +1237,14 @@ static const IDirectDraw2Vtbl g_dd2_vtbl = {
 
 /* ==================== Экспортируемые точки входа ==================== */
 
+void crash_diag_init(void);
+
 HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pUnkOuter)
 {
     (void)lpGUID;
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!lplpDD) return DDERR_INVALIDPARAMS;
+    crash_diag_init();
 
     FakeDDState *st = (FakeDDState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDDState));
     FakeDD1 *dd1 = (FakeDD1 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDD1));

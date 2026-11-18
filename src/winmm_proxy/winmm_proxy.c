@@ -21,6 +21,7 @@
 
 /* Системная winmm.dll и указатели на внутренние функции */
 extern void winmm_init_forwards(HMODULE sys_winmm);
+extern void heap_unify_init(void);
 
 static HMODULE g_sys_winmm = NULL;
 
@@ -278,6 +279,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
+        heap_unify_init();
         InitializeCriticalSection(&g_cs);
         g_stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
         GetModuleFileNameA(NULL, g_exe_dir, MAX_PATH);

@@ -1,6 +1,7 @@
 add_library(ddraw_emu SHARED
     ddraw_emu.c
     cursor_fix.c
+    crash_diag.c
     ddraw_emu.def
 )
 
