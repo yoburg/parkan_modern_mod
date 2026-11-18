@@ -345,16 +345,30 @@ static HRESULT WINAPI clip_GetClipList(IDirectDrawClipper *This, LPRECT rc, LPRG
         *sz = needed;
         return DDERR_REGIONTOOSMALL;
     }
-    RECT client = {0};
-    if (c->hwnd && IsWindow(c->hwnd))
-        GetClientRect(c->hwnd, &client);
+    RECT screen_rc = {0};
+    DWORD nrects = 0;
+    if (c->hwnd && IsWindow(c->hwnd) && !IsIconic(c->hwnd)) {
+        RECT cr = {0};
+        if (GetClientRect(c->hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+            POINT tl = { cr.left, cr.top };
+            POINT br = { cr.right, cr.bottom };
+            ClientToScreen(c->hwnd, &tl);
+            ClientToScreen(c->hwnd, &br);
+            screen_rc.left = tl.x;
+            screen_rc.top = tl.y;
+            screen_rc.right = br.x;
+            screen_rc.bottom = br.y;
+            nrects = 1;
+        }
+    }
     rgn->rdh.dwSize = sizeof(RGNDATAHEADER);
     rgn->rdh.iType = RDH_RECTANGLES;
-    rgn->rdh.nCount = 1;
-    rgn->rdh.nRgnSize = sizeof(RECT);
-    rgn->rdh.rcBound = client;
-    memcpy(rgn->Buffer, &client, sizeof(RECT));
-    *sz = needed;
+    rgn->rdh.nCount = nrects;
+    rgn->rdh.nRgnSize = nrects * sizeof(RECT);
+    rgn->rdh.rcBound = screen_rc;
+    if (nrects)
+        memcpy(rgn->Buffer, &screen_rc, sizeof(RECT));
+    *sz = sizeof(RGNDATAHEADER) + rgn->rdh.nRgnSize;
     return DD_OK;
 }
 
