@@ -187,6 +187,9 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
 
 static void present_surface(FakeSurface *s)
 {
+    extern void cursor_fix_on_present(void);
+    cursor_fix_on_present();
+
     if (!s || !s->is_primary || !s->pixels)
         return;
     FakeDDState *st = s->st;
@@ -1161,6 +1164,8 @@ static HRESULT WINAPI dd_RestoreDisplayMode(IDirectDraw *This)
     return DD_OK;
 }
 
+extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
+
 static HRESULT WINAPI dd_SetCooperativeLevel(IDirectDraw *This, HWND hwnd, DWORD flags)
 {
     FakeDDState *st = ((FakeDD1 *)This)->st;
@@ -1168,6 +1173,7 @@ static HRESULT WINAPI dd_SetCooperativeLevel(IDirectDraw *This, HWND hwnd, DWORD
     st->coop_flags = flags;
     if (hwnd && st->width && st->height)
         adjust_game_window(hwnd, st->width, st->height);
+    cursor_fix_attach(hwnd, st->width, st->height);
     return DD_OK;
 }
 
@@ -1178,6 +1184,7 @@ static HRESULT WINAPI dd1_SetDisplayMode(IDirectDraw *This, DWORD w, DWORD h, DW
     st->height = h;
     st->bpp = bpp;
     adjust_game_window(st->hwnd, w, h);
+    cursor_fix_attach(st->hwnd, w, h);
     return DD_OK;
 }
 
@@ -1189,6 +1196,7 @@ static HRESULT WINAPI dd2_SetDisplayMode(IDirectDraw2 *This, DWORD w, DWORD h, D
     st->height = h;
     st->bpp = bpp;
     adjust_game_window(st->hwnd, w, h);
+    cursor_fix_attach(st->hwnd, w, h);
     return DD_OK;
 }
 
