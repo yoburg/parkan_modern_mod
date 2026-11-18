@@ -38,12 +38,11 @@ enum {
 
 /* --- Упакованные дельта-таблицы VQ стандарта Indeo 3.2 (little-endian) --- */
 
-#define PD16(a, b) ((uint16_t)(((uint16_t)(uint8_t)(b) << 8) | (uint8_t)(a)))
+#define PD16(a, b) ((uint16_t)(int16_t)(((b) * 256) + (a)))
 #define E2_16(a, b) PD16(a, b), PD16(-(a), -(b))
 #define E4_16(a, b) PD16(a, b), PD16(-(a), -(b)), PD16(b, a), PD16(-(b), -(a))
 
-#define PD32(a, b) ((int32_t)(((uint32_t)(uint8_t)(b) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
-                              ((uint32_t)(uint8_t)(a) << 8)  | (uint8_t)(a)))
+#define PD32(a, b) ((int32_t)(((b) * (1 << 24)) + ((b) * (1 << 16)) + ((a) * (1 << 8)) + (a)))
 #define E2_32(a, b) PD32(a, b), PD32(-(a), -(b))
 #define E4_32(a, b) PD32(a, b), PD32(-(a), -(b)), PD32(b, a), PD32(-(b), -(a))
 

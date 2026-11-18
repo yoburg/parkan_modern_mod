@@ -187,6 +187,7 @@ typedef struct {
     DWORD               write_pos;
     DWORD               last_play_cur;
     uint64_t            total_played;
+    uint64_t            total_written;
     uint32_t            next_audio_chunk;
     DWORD               last_progress_tick;
 } NavAudioRing;
@@ -238,8 +239,10 @@ static void feed_audio_chunk(const NavVideo *self, NavAudioRing *ring)
     if (chunk_len > ring->buf_bytes)
         chunk_len = ring->buf_bytes;
 
-    if (SUCCEEDED(lock_and_write(ring->buf, ring->write_pos, src, chunk_len)))
+    if (SUCCEEDED(lock_and_write(ring->buf, ring->write_pos, src, chunk_len))) {
         ring->write_pos = (ring->write_pos + chunk_len) % ring->buf_bytes;
+        ring->total_written += chunk_len;
+    }
 }
 
 static void audio_ring_init(const NavVideo *self, NavAudioRing *ring)
@@ -255,9 +258,9 @@ static void audio_ring_init(const NavVideo *self, NavAudioRing *ring)
     if (preload < 4u)
         preload = 4u;
 
-    DWORD buf_bytes = (preload + 2u) * hdr->aud_bytes_per_frame;
-    if (buf_bytes < hdr->aud_bytes_per_frame * 4u)
-        buf_bytes = hdr->aud_bytes_per_frame * 4u;
+    DWORD buf_bytes = (preload + 8u) * hdr->aud_bytes_per_frame;
+    if (buf_bytes < hdr->aud_bytes_per_frame * 8u)
+        buf_bytes = hdr->aud_bytes_per_frame * 8u;
 
     WAVEFORMATEX wfx = hdr->wfx;
     wfx.cbSize = 0;
@@ -312,6 +315,27 @@ static int default_esc_poll(HWND hwnd)
         if (msg.message == WM_KEYUP && msg.wParam == VK_ESCAPE)
             return 1;
     }
+    return 0;
+}
+
+static int pump_non_input_messages(const NavVideo *self)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0x00FFu, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage((int)msg.wParam);
+            return 1;
+        }
+        if (msg.message == WM_PAINT) {
+            ValidateRect(msg.hwnd, NULL);
+            if (msg.hwnd == self->hwnd)
+                blit_frame_to_hwnd(self);
+        } else {
+            DispatchMessageA(&msg);
+        }
+    }
+    /* Сбрасываем счётчик зависания окна DWM и обрабатываем межпоточные SendMessage */
+    PeekMessageA(&msg, NULL, 0, 0, PM_NOREMOVE);
     return 0;
 }
 
@@ -507,6 +531,10 @@ static int __stdcall nav_play(NavVideo *self, NavAbortCallback abort_cb, DWORD u
             aborted = 1;
             break;
         }
+        if (pump_non_input_messages(self)) {
+            aborted = 1;
+            break;
+        }
 
         uint32_t target_frame;
         if (!use_timer && audio.buf) {
@@ -539,12 +567,11 @@ static int __stdcall nav_play(NavVideo *self, NavAbortCallback abort_cb, DWORD u
                 target_frame = total_frames;
         }
 
-        /* Поддерживаем опережающее заполнение аудиобуфера */
+        /* Поддерживаем опережающее заполнение аудиобуфера без перезаписи непроигранного звука */
         if (audio.buf) {
-            uint32_t want_chunk = (uint32_t)self->cur_frame + preload;
-            if (want_chunk > hdr->num_chunks + 2u)
-                want_chunk = hdr->num_chunks + 2u;
-            while (audio.next_audio_chunk < want_chunk)
+            uint64_t want_bytes = audio.total_played + (uint64_t)preload * hdr->aud_bytes_per_frame;
+            while (audio.total_written < want_bytes &&
+                   audio.next_audio_chunk < hdr->num_chunks + 4u)
                 feed_audio_chunk(self, &audio);
         }
 
