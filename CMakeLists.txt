@@ -14,3 +14,4 @@ endif()
 set(PARKAN_RUN_DIR "${CMAKE_SOURCE_DIR}/run" CACHE PATH "Папка рабочей копии игры")
 
 add_subdirectory(src/winmm_proxy)
+add_subdirectory(src/ddraw_emu)
