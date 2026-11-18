@@ -1,0 +1,10 @@
+LIBRARY winmm
+EXPORTS
+    joyGetDevCapsA
+    joyGetNumDevs
+    joyGetPosEx
+    mciGetErrorStringA
+    mciSendCommandA
+    timeBeginPeriod
+    timeEndPeriod
+    timeGetTime

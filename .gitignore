@@ -1,5 +1,9 @@
 ﻿# Оригинальные файлы игры (защищены авторским правом) - не коммитим
 Parkan/
+Parkan_The_Impreial_Chronicles_ISO_RUS/
+*.iso
+*.bin
+*.cue
 build/
 out/
 *.pyc
