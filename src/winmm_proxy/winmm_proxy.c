@@ -19,15 +19,11 @@
 #define CD_TOTAL_TRACKS      7
 #define CHUNK_BYTES          (44100 * 4 / 10) /* ~100 мс на буфер */
 
-/* Системная winmm.dll и указатели на оригинальные функции */
+/* Системная winmm.dll и указатели на внутренние функции */
+extern void winmm_init_forwards(HMODULE sys_winmm);
+
 static HMODULE g_sys_winmm = NULL;
 
-static DWORD    (WINAPI *p_timeGetTime)(void);
-static MMRESULT (WINAPI *p_timeBeginPeriod)(UINT);
-static MMRESULT (WINAPI *p_timeEndPeriod)(UINT);
-static UINT     (WINAPI *p_joyGetNumDevs)(void);
-static MMRESULT (WINAPI *p_joyGetDevCapsA)(UINT_PTR, LPJOYCAPSA, UINT);
-static MMRESULT (WINAPI *p_joyGetPosEx)(UINT, LPJOYINFOEX);
 static MCIERROR (WINAPI *p_mciSendCommandA)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
 static BOOL     (WINAPI *p_mciGetErrorStringA)(MCIERROR, LPSTR, UINT);
 
@@ -63,13 +59,9 @@ static void load_sys_winmm(void)
     if (!g_sys_winmm)
         return;
 
+    winmm_init_forwards(g_sys_winmm);
+
 #define RESOLVE(fn) p_##fn = (void *)GetProcAddress(g_sys_winmm, #fn)
-    RESOLVE(timeGetTime);
-    RESOLVE(timeBeginPeriod);
-    RESOLVE(timeEndPeriod);
-    RESOLVE(joyGetNumDevs);
-    RESOLVE(joyGetDevCapsA);
-    RESOLVE(joyGetPosEx);
     RESOLVE(mciSendCommandA);
     RESOLVE(mciGetErrorStringA);
     RESOLVE(waveOutOpen);
@@ -294,49 +286,21 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
             *slash = '\0';
         load_sys_winmm();
     } else if (reason == DLL_PROCESS_DETACH) {
-        EnterCriticalSection(&g_cs);
-        stop_playback_locked();
-        LeaveCriticalSection(&g_cs);
-        if (g_stop_event)
-            CloseHandle(g_stop_event);
-        DeleteCriticalSection(&g_cs);
-        if (g_sys_winmm)
-            FreeLibrary(g_sys_winmm);
+        if (reserved == NULL) {
+            EnterCriticalSection(&g_cs);
+            stop_playback_locked();
+            LeaveCriticalSection(&g_cs);
+            if (g_stop_event)
+                CloseHandle(g_stop_event);
+            DeleteCriticalSection(&g_cs);
+            if (g_sys_winmm)
+                FreeLibrary(g_sys_winmm);
+        }
     }
     return TRUE;
 }
 
-/* --- Пробрасываемые функции winmm --- */
-
-DWORD WINAPI timeGetTime(void)
-{
-    return p_timeGetTime ? p_timeGetTime() : GetTickCount();
-}
-
-MMRESULT WINAPI timeBeginPeriod(UINT period)
-{
-    return p_timeBeginPeriod ? p_timeBeginPeriod(period) : TIMERR_NOERROR;
-}
-
-MMRESULT WINAPI timeEndPeriod(UINT period)
-{
-    return p_timeEndPeriod ? p_timeEndPeriod(period) : TIMERR_NOERROR;
-}
-
-UINT WINAPI joyGetNumDevs(void)
-{
-    return p_joyGetNumDevs ? p_joyGetNumDevs() : 0;
-}
-
-MMRESULT WINAPI joyGetDevCapsA(UINT_PTR id, LPJOYCAPSA caps, UINT size)
-{
-    return p_joyGetDevCapsA ? p_joyGetDevCapsA(id, caps, size) : JOYERR_PARMS;
-}
-
-MMRESULT WINAPI joyGetPosEx(UINT id, LPJOYINFOEX info)
-{
-    return p_joyGetPosEx ? p_joyGetPosEx(id, info) : JOYERR_UNPLUGGED;
-}
+/* --- Перехват MCI CD-Audio --- */
 
 BOOL WINAPI mciGetErrorStringA(MCIERROR err, LPSTR buf, UINT len)
 {
