@@ -1,8 +1,9 @@
 /*
  * Расширение системного Escape-меню PARKAN.EXE и нативное сабменю «Настройки».
  *
- * Патчит вход в функцию Escape-меню (0x004058D0), добавляет 6-ю кнопку «Настройки»
- * и реализует выбор разрешения экрана (от 640x480 до 4K), аспекта (4:3, 16:9, 21:9)
+ * Патчит вход в функцию Escape-меню (0x004058D0), добавляет кнопку «Настройки»
+ * с категориями (Видео, Аудио, Управление, Сложность) и реализует в разделе «Видео»
+ * выбор разрешения экрана (от 640x480 до 4K), соотношения сторон (4:3, 16:9, 21:9)
  * и режима отображения (Оконный, Оконный без рамок, Полноэкранный) с сохранением
  * в parkan_video.ini и немедленным применением через NGI32.DLL / ddraw_emu.
  */
@@ -30,7 +31,7 @@ extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const B
 #define S_RETRY          "\xCF\xEE\xE2\xF2\xEE\xF0\xE8\xF2\xFC \xD1\xED\xE0\xF7\xE0\xEB\xE0" /* Повторить Сначала */
 
 #define S_RESOLUTION     "\xD0\xE0\xE7\xF0\xE5\xF8\xE5\xED\xE8\xE5" /* Разрешение */
-#define S_ASPECT         "\xC0\xF1\xEF\xE5\xEA\xF2 \xFD\xEA\xF0\xE0\xED\xE0" /* Аспект экрана */
+#define S_ASPECT         "\xD1\xEE\xEE\xF2\xED\xEE\xF8\xE5\xED\xE8\xE5 \xF1\xF2\xEE\xF0\xEE\xED" /* Соотношение сторон */
 #define S_MODE           "\xD0\xE5\xE6\xE8\xEC" /* Режим */
 #define S_MODE_WINDOWED  "\xCE\xEA\xEE\xED\xED\xFB\xE9" /* Оконный */
 #define S_MODE_BORDERLESS "\xCE\xEA\xEE\xED\xED\xFB\xE9 \xE1\xE5\xE7 \xF0\xE0\xEC\xEE\xEA" /* Оконный без рамок */
@@ -38,6 +39,10 @@ extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const B
 #define S_APPLY          "\xCF\xF0\xE8\xEC\xE5\xED\xE8\xF2\xFC" /* Применить */
 #define S_DEFAULTS       "\xCF\xEE \xF3\xEC\xEE\xEB\xF7\xE0\xED\xE8\xFE" /* По умолчанию */
 #define S_BACK           "\xCD\xE0\xE7\xE0\xE4" /* Назад */
+#define S_CAT_VIDEO      "\xC2\xE8\xE4\xE5\xEE" /* Видео */
+#define S_CAT_AUDIO      "\xC0\xF3\xE4\xE8\xEE" /* Аудио */
+#define S_CAT_CONTROLS   "\xD3\xEF\xF0\xE0\xE2\xEB\xE5\xED\xE8\xE5" /* Управление */
+#define S_CAT_DIFFICULTY "\xD1\xEB\xEE\xE6\xED\xEE\xF1\xF2\xFC" /* Сложность */
 
 /* --- Адреса глобальных переменных и внутренних функций PARKAN.EXE --- */
 #define G_SPRITES        ((void **)0x0044F460u)
@@ -241,7 +246,197 @@ static void step_settings_row(VideoConfig *staged, int row_1based, int dir)
     }
 }
 
-static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr)
+static int hit_test_wide_panel(int mx, int my, int row_count)
+{
+    if (mx >= 465 && mx <= 560 && my >= 79 && my <= 93)
+        return 11; /* Отменить */
+    for (int r = 1; r <= row_count; ++r) {
+        int top = 113 + (r - 1) * 17;
+        int bottom = 127 + (r - 1) * 17;
+        if (mx >= 71 && mx <= 568 && my >= top && my <= bottom)
+            return r;
+    }
+    return 0;
+}
+
+static void draw_wide_panel_frame(const NgiApi *ngi, void *svrt, void **spr,
+                                  int anim, int hover, const char *title,
+                                  const char *const *rows, int row_count)
+{
+    ngi->vrtPutNgb(svrt, spr[28]);
+
+    if (hover == 11) {
+        ngi->vrtTextOut(svrt, G_FONT_HI, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
+    } else {
+        ngi->vrtPutNgb(svrt, spr[29 + anim]);
+        ngi->vrtTextOut(svrt, G_FONT_NORM, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
+    }
+
+    int title_len = (int)strlen(title);
+    ngi->vrtTextOut(svrt, G_FONT_HI, title, title_len, 210 - title_len * 3, 82);
+
+    for (int r = 1; r <= row_count; ++r) {
+        int y = 116 + (r - 1) * 17;
+        int len = (int)strlen(rows[r - 1]);
+        if (hover == r) {
+            ngi->vrtPutNgb(svrt, spr[62 + (r - 1) * 3 + anim]);
+            ngi->vrtTextOut(svrt, G_FONT_HI, rows[r - 1], len, 110, y);
+        } else {
+            ngi->vrtPutNgb(svrt, spr[32 + (r - 1) * 3 + anim]);
+            ngi->vrtTextOut(svrt, G_FONT_NORM, rows[r - 1], len, 110, y);
+        }
+    }
+
+    ngi->vrtFlush(svrt);
+}
+
+static void poll_submenu_mousemove(HWND hwnd, int *pmx, int *pmy)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
+        LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+        *pmx = (int)(short)LOWORD(glp);
+        *pmy = (int)(short)HIWORD(glp);
+    }
+}
+
+static void apply_staged_video(const VideoConfig *cfg, const NgiApi *ngi, void *svrt, HWND *phwnd)
+{
+    video_config_set(cfg);
+    video_config_apply(*phwnd);
+    *phwnd = G_MAIN_HWND;
+    ddraw_emu_refresh_present();
+    ngi->vrtFlush(svrt);
+}
+
+static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                              int *pmx, int *pmy, int *panim)
+{
+    VideoConfig staged;
+    video_config_get(&staged);
+
+    int anim = *panim;
+    int mx = *pmx, my = *pmy;
+    BOOL running = TRUE;
+
+    while (running) {
+        poll_non_input_messages();
+        poll_submenu_mousemove(hwnd, &mx, &my);
+
+        int hover = hit_test_wide_panel(mx, my, 6);
+        G_MENU_HOVER = (DWORD)hover;
+
+        char rows[6][96];
+        format_resolution_row(&staged, rows[0], sizeof(rows[0]));
+        format_aspect_row(&staged, rows[1], sizeof(rows[1]));
+        format_mode_row(&staged, rows[2], sizeof(rows[2]));
+        lstrcpynA(rows[3], S_APPLY, sizeof(rows[3]));
+        lstrcpynA(rows[4], S_DEFAULTS, sizeof(rows[4]));
+        lstrcpynA(rows[5], S_BACK, sizeof(rows[5]));
+        const char *row_ptrs[6] = { rows[0], rows[1], rows[2], rows[3], rows[4], rows[5] };
+
+        draw_wide_panel_frame(ngi, svrt, spr, anim, hover, S_CAT_VIDEO, row_ptrs, 6);
+        anim = (anim + 1) % 3;
+        Sleep(80);
+
+        MSG msg;
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int crow = hit_test_wide_panel(mx, my, 6);
+            if (crow == 11 || crow == 6) {
+                running = FALSE;
+            } else if (crow >= 1 && crow <= 3) {
+                step_settings_row(&staged, crow, +1);
+            } else if (crow == 4) {
+                apply_staged_video(&staged, ngi, svrt, &hwnd);
+            } else if (crow == 5) {
+                staged.width = 640;
+                staged.height = 480;
+                staged.aspect = VIDEO_ASPECT_4_3;
+                staged.mode = VIDEO_MODE_WINDOWED;
+                apply_staged_video(&staged, ngi, svrt, &hwnd);
+            }
+        } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int crow = hit_test_wide_panel(mx, my, 6);
+            if (crow >= 1 && crow <= 3)
+                step_settings_row(&staged, crow, -1);
+            else
+                running = FALSE;
+        } else {
+            MSG kmsg;
+            while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
+                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    running = FALSE;
+                    break;
+                } else if (kmsg.message == WM_KEYDOWN && (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
+                    int dir = (kmsg.wParam == VK_RIGHT) ? +1 : -1;
+                    if (hover >= 1 && hover <= 3)
+                        step_settings_row(&staged, hover, dir);
+                }
+            }
+        }
+
+        poll_cd_music(hwnd);
+    }
+
+    *pmx = mx;
+    *pmy = my;
+    *panim = anim;
+}
+
+static void run_placeholder_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                                    const char *title, int *pmx, int *pmy, int *panim)
+{
+    const char *rows[1] = { S_BACK };
+    int anim = *panim;
+    int mx = *pmx, my = *pmy;
+    BOOL running = TRUE;
+
+    while (running) {
+        poll_non_input_messages();
+        poll_submenu_mousemove(hwnd, &mx, &my);
+
+        int hover = hit_test_wide_panel(mx, my, 1);
+        G_MENU_HOVER = (DWORD)hover;
+
+        draw_wide_panel_frame(ngi, svrt, spr, anim, hover, title, rows, 1);
+        anim = (anim + 1) % 3;
+        Sleep(80);
+
+        MSG msg;
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int crow = hit_test_wide_panel(mx, my, 1);
+            if (crow == 1 || crow == 11)
+                running = FALSE;
+        } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
+            running = FALSE;
+        } else {
+            MSG kmsg;
+            while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
+                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    running = FALSE;
+                    break;
+                }
+            }
+        }
+
+        poll_cd_music(hwnd);
+    }
+
+    *pmx = mx;
+    *pmy = my;
+    *panim = anim;
+}
+
+static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr, int *pmx, int *pmy)
 {
     /* Захватываем фон первичной поверхности под широкое сабменю (68, 68, 504, 224) */
     const int cap_x = 68, cap_y = 68, cap_w = 504, cap_h = 224;
@@ -257,124 +452,64 @@ static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr)
     ngi->vrtRectangle(svrt, 0, cap_x, cap_y, cap_x + cap_w, cap_y + cap_h);
     ngi->vrtPutNgb(svrt, spr[28]);
 
-    VideoConfig staged;
-    video_config_get(&staged);
-
-    /* Слоты 0..5 = строки 1..6; слот 6 = верхняя правая кнопка "Отменить" */
-    static const RECT s_rects[] = {
-        {  71, 113, 568, 127 }, /* 1: Разрешение */
-        {  71, 130, 568, 144 }, /* 2: Аспект */
-        {  71, 147, 568, 161 }, /* 3: Режим */
-        {  71, 164, 568, 178 }, /* 4: Применить */
-        {  71, 181, 568, 195 }, /* 5: По умолчанию */
-        {  71, 198, 568, 212 }, /* 6: Назад */
-        { 465,  79, 560,  93 }, /* 7 -> Отменить (mapped hover=11) */
-        { -1, -1, -1, -1 }
+    const char *hub_rows[5] = {
+        S_CAT_VIDEO,
+        S_CAT_AUDIO,
+        S_CAT_CONTROLS,
+        S_CAT_DIFFICULTY,
+        S_BACK
     };
-    static const int s_row_y[6] = { 116, 133, 150, 167, 184, 201 };
 
     int anim = 0;
-    int mx = (int)G_MOUSE_X, my = (int)G_MOUSE_Y;
+    int mx = *pmx, my = *pmy;
     BOOL running = TRUE;
 
     while (running) {
         poll_non_input_messages();
+        poll_submenu_mousemove(hwnd, &mx, &my);
 
-        MSG msg;
-        while (PeekMessageA(&msg, NULL, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
-            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
-            mx = (int)(short)LOWORD(glp);
-            my = (int)(short)HIWORD(glp);
-        }
-
-        int hit = hit_test_rects(mx, my, s_rects);
-        int hover = (hit == 6) ? 11 : ((hit >= 0) ? (hit + 1) : 0);
+        int hover = hit_test_wide_panel(mx, my, 5);
         G_MENU_HOVER = (DWORD)hover;
 
-        /* Рисуем фон сабменю, плашку, заголовок и 6 строк */
-        ngi->vrtPutNgb(svrt, spr[28]);
-        if (hover == 11) {
-            ngi->vrtTextOut(svrt, G_FONT_HI, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
-        } else {
-            ngi->vrtPutNgb(svrt, spr[29 + anim]);
-            ngi->vrtTextOut(svrt, G_FONT_NORM, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
-            int title_len = (int)strlen(S_SETTINGS);
-            ngi->vrtTextOut(svrt, G_FONT_HI, S_SETTINGS, title_len, 210 - title_len * 3, 82);
-        }
-
-        char rows[6][96];
-        format_resolution_row(&staged, rows[0], sizeof(rows[0]));
-        format_aspect_row(&staged, rows[1], sizeof(rows[1]));
-        format_mode_row(&staged, rows[2], sizeof(rows[2]));
-        lstrcpynA(rows[3], S_APPLY, sizeof(rows[3]));
-        lstrcpynA(rows[4], S_DEFAULTS, sizeof(rows[4]));
-        lstrcpynA(rows[5], S_BACK, sizeof(rows[5]));
-
-        for (int r = 1; r <= 6; ++r) {
-            int len = (int)strlen(rows[r - 1]);
-            if (hover == r) {
-                ngi->vrtPutNgb(svrt, spr[62 + (r - 1) * 3 + anim]);
-                ngi->vrtTextOut(svrt, G_FONT_HI, rows[r - 1], len, 110, s_row_y[r - 1]);
-            } else {
-                ngi->vrtPutNgb(svrt, spr[32 + (r - 1) * 3 + anim]);
-                ngi->vrtTextOut(svrt, G_FONT_NORM, rows[r - 1], len, 110, s_row_y[r - 1]);
-            }
-        }
-
-        ngi->vrtFlush(svrt);
+        draw_wide_panel_frame(ngi, svrt, spr, anim, hover, S_SETTINGS, hub_rows, 5);
         anim = (anim + 1) % 3;
         Sleep(80);
 
+        MSG msg;
         if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
             LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
             mx = (int)(short)LOWORD(glp);
             my = (int)(short)HIWORD(glp);
-            int ch = hit_test_rects(mx, my, s_rects);
-            int crow = (ch == 6) ? 11 : ((ch >= 0) ? (ch + 1) : 0);
-            if (crow == 11 || crow == 6) {
-                running = FALSE;
-            } else if (crow >= 1 && crow <= 3) {
-                step_settings_row(&staged, crow, +1);
+            int crow = hit_test_wide_panel(mx, my, 5);
+            if (crow == 1) {
+                run_video_submenu(ngi, hwnd, spr, svrt, &mx, &my, &anim);
+                hwnd = G_MAIN_HWND;
+            } else if (crow == 2) {
+                run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_AUDIO, &mx, &my, &anim);
+            } else if (crow == 3) {
+                run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_CONTROLS, &mx, &my, &anim);
             } else if (crow == 4) {
-                video_config_set(&staged);
-                video_config_apply(hwnd);
-                ddraw_emu_refresh_present();
-                ngi->vrtFlush(svrt);
-            } else if (crow == 5) {
-                staged.width = 640;
-                staged.height = 480;
-                staged.aspect = VIDEO_ASPECT_4_3;
-                staged.mode = VIDEO_MODE_WINDOWED;
-                video_config_set(&staged);
-                video_config_apply(hwnd);
-                ddraw_emu_refresh_present();
-                ngi->vrtFlush(svrt);
+                run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, &mx, &my, &anim);
+            } else if (crow == 5 || crow == 11) {
+                running = FALSE;
             }
         } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
-            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
-            mx = (int)(short)LOWORD(glp);
-            my = (int)(short)HIWORD(glp);
-            int ch = hit_test_rects(mx, my, s_rects);
-            int crow = (ch >= 0 && ch < 6) ? (ch + 1) : 0;
-            if (crow >= 1 && crow <= 3)
-                step_settings_row(&staged, crow, -1);
-            else
-                running = FALSE;
+            running = FALSE;
         } else {
             MSG kmsg;
             while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
                 if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
                     running = FALSE;
-                } else if (kmsg.message == WM_KEYDOWN && (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
-                    int dir = (kmsg.wParam == VK_RIGHT) ? +1 : -1;
-                    if (hover >= 1 && hover <= 3)
-                        step_settings_row(&staged, hover, dir);
+                    break;
                 }
             }
         }
 
         poll_cd_music(hwnd);
     }
+
+    *pmx = mx;
+    *pmy = my;
 
     ngi->vrtUnbind(svrt);
     if (has_bg)
@@ -610,7 +745,7 @@ static void __cdecl parkan_escape_menu(void)
                 break;
 
             case 5: /* Настройки */
-                run_settings_submenu(&ngi, hwnd, G_SPRITES);
+                run_settings_submenu(&ngi, hwnd, G_SPRITES, &mx, &my);
                 hwnd = G_MAIN_HWND;
                 ngi.vrtRectangle(vrt, 0, 200, 92, 440, 296);
                 ngi.vrtPutNgb(vrt, G_SPRITES[0]);
