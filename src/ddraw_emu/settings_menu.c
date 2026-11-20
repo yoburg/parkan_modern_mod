@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "video_config.h"
+#include "difficulty.h"
 
 extern LPARAM cursor_fix_phys_to_game(HWND hwnd, LPARAM lParam);
 extern void   ddraw_emu_refresh_present(void);
@@ -47,6 +48,10 @@ extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const B
 #define S_VOL_MUSIC      "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xEC\xF3\xE7\xFB\xEA\xE8" /* Громкость музыки */
 #define S_VOL_EFFECTS    "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xFD\xF4\xF4\xE5\xEA\xF2\xEE\xE2" /* Громкость эффектов */
 #define S_VOL_VIDEO      "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xE2\xE8\xE4\xE5\xEE\xF0\xEE\xEB\xE8\xEA\xEE\xE2" /* Громкость видеороликов */
+#define S_DIFF_SPACE_IN  "\xCF\xEE\xEB\xF3\xF7\xE0\xE5\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEA\xEE\xF1\xEC\xEE\xF1)" /* Получаемый урон (космос) */
+#define S_DIFF_SPACE_OUT "\xCD\xE0\xED\xEE\xF1\xE8\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEA\xEE\xF1\xEC\xEE\xF1)" /* Наносимый урон (космос) */
+#define S_DIFF_WALK_IN   "\xCF\xEE\xEB\xF3\xF7\xE0\xE5\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)" /* Получаемый урон (пеший) */
+#define S_DIFF_WALK_OUT  "\xCD\xE0\xED\xEE\xF1\xE8\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)" /* Наносимый урон (пеший) */
 
 /* --- Адреса глобальных переменных и внутренних функций PARKAN.EXE --- */
 #define G_SPRITES        ((void **)0x0044F460u)
@@ -402,12 +407,6 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
     *panim = anim;
 }
 
-#define AUDIO_SLIDER_X0     280
-#define AUDIO_SLIDER_X1     480
-#define AUDIO_SLIDER_HIT_X0 272
-#define AUDIO_SLIDER_HIT_X1 488
-#define AUDIO_PCT_X         492
-
 typedef struct {
     int border;
     int bg;
@@ -416,7 +415,22 @@ typedef struct {
     int fill_hov;
     int thumb_norm;
     int thumb_hov;
-} AudioSliderColors;
+} SliderColors;
+
+typedef struct {
+    int x0;
+    int x1;
+    int hit_x0;
+    int hit_x1;
+    int pct_x;
+    int min_pct;
+    int max_pct;
+    int step_pct;
+    int step_px;
+    int seg_w;
+} SliderSpec;
+
+typedef void (*FnSliderCommit)(const int vals[4]);
 
 typedef void (WINAPI *FnAudioGetConfig)(int *, int *, int *, int *);
 typedef void (WINAPI *FnAudioSetConfig)(int, int, int, int);
@@ -484,48 +498,62 @@ static int find_ngi_palette_color(const NgiApi *ngi, BYTE r, BYTE g, BYTE b)
     return 0x10000 | best_idx;
 }
 
-static int slider_x_to_pct(int mx)
+static int slider_clamp_step(const SliderSpec *spec, int val)
 {
-    if (mx <= AUDIO_SLIDER_X0)
-        return 0;
-    int step = (mx - AUDIO_SLIDER_X0 + 5) / 10;
-    if (step > 20)
-        step = 20;
-    return step * 5;
+    if (val < spec->min_pct) val = spec->min_pct;
+    if (val > spec->max_pct) val = spec->max_pct;
+    int off = val - spec->min_pct;
+    int st = (off + spec->step_pct / 2) / spec->step_pct;
+    int max_st = (spec->max_pct - spec->min_pct) / spec->step_pct;
+    if (st > max_st) st = max_st;
+    return spec->min_pct + st * spec->step_pct;
 }
 
-static void update_audio_vol(int vols[4], int idx, int next_val)
+static int slider_x_to_pct(const SliderSpec *spec, int mx)
+{
+    if (mx <= spec->x0)
+        return spec->min_pct;
+    int total_segs = (spec->max_pct - spec->min_pct) / spec->step_pct;
+    int step = (mx - spec->x0 + spec->step_px / 2) / spec->step_px;
+    if (step > total_segs)
+        step = total_segs;
+    return spec->min_pct + step * spec->step_pct;
+}
+
+static void update_slider_val(int vals[4], int idx, int next_val,
+                              const SliderSpec *spec, FnSliderCommit commit)
 {
     if (idx < 0 || idx > 3)
         return;
-    if (next_val < 0) next_val = 0;
-    if (next_val > 100) next_val = 100;
-    next_val = ((next_val + 2) / 5) * 5;
-    if (vols[idx] != next_val) {
-        vols[idx] = next_val;
-        audio_bridge_set(vols[0], vols[1], vols[2], vols[3]);
+    next_val = slider_clamp_step(spec, next_val);
+    if (vals[idx] != next_val) {
+        vals[idx] = next_val;
+        if (commit)
+            commit(vals);
     }
 }
 
-static void draw_audio_slider(const NgiApi *ngi, void *svrt, int row_1based, int pct,
-                              BOOL is_hovered, const AudioSliderColors *cols)
+static void draw_slider_row(const NgiApi *ngi, void *svrt, int row_1based, int pct,
+                            BOOL is_hovered, const SliderSpec *spec,
+                            const SliderColors *cols)
 {
     int row_top = 113 + (row_1based - 1) * 17;
-    ngi->vrtRectangle(svrt, cols->border, 278, row_top + 2, 482, row_top + 12);
-    ngi->vrtRectangle(svrt, cols->bg,     279, row_top + 3, 481, row_top + 11);
+    ngi->vrtRectangle(svrt, cols->border, spec->x0 - 2, row_top + 2, spec->x1 + 2, row_top + 12);
+    ngi->vrtRectangle(svrt, cols->bg,     spec->x0 - 1, row_top + 3, spec->x1 + 1, row_top + 11);
 
-    int active_segs = pct / 5;
-    int fill_col = is_hovered ? cols->fill_hov : cols->fill_norm;
-    for (int i = 0; i < 20; ++i) {
-        int sx0 = 281 + i * 10;
-        int sx1 = sx0 + 7;
+    int total_segs  = (spec->max_pct - spec->min_pct) / spec->step_pct;
+    int active_segs = (pct - spec->min_pct) / spec->step_pct;
+    int fill_col    = is_hovered ? cols->fill_hov : cols->fill_norm;
+    for (int i = 0; i < total_segs; ++i) {
+        int sx0 = spec->x0 + 1 + i * spec->step_px;
+        int sx1 = sx0 + spec->seg_w;
         if (i < active_segs)
             ngi->vrtRectangle(svrt, fill_col, sx0, row_top + 4, sx1, row_top + 10);
         else
             ngi->vrtRectangle(svrt, cols->seg_inactive, sx0, row_top + 5, sx1, row_top + 9);
     }
 
-    int thumb_x = AUDIO_SLIDER_X0 + pct * 2;
+    int thumb_x = spec->x0 + active_segs * spec->step_px;
     int thumb_col = is_hovered ? cols->thumb_hov : cols->thumb_norm;
     ngi->vrtRectangle(svrt, thumb_col, thumb_x - 2, row_top + 1, thumb_x + 2, row_top + 13);
 
@@ -533,16 +561,16 @@ static void draw_audio_slider(const NgiApi *ngi, void *svrt, int row_1based, int
     _snprintf_s(pct_text, sizeof(pct_text), _TRUNCATE, "%3d%%", pct);
     ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
                     pct_text, (int)strlen(pct_text),
-                    AUDIO_PCT_X, 116 + (row_1based - 1) * 17);
+                    spec->pct_x, 116 + (row_1based - 1) * 17);
 }
 
-static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
-                              int *pmx, int *pmy, int *panim)
+static void run_slider_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                               const char *title, const char *const rows[5],
+                               int vals[4], const SliderSpec *spec,
+                               FnSliderCommit commit,
+                               int *pmx, int *pmy, int *panim)
 {
-    int vols[4] = { 100, 100, 100, 100 };
-    audio_bridge_get(&vols[0], &vols[1], &vols[2], &vols[3]);
-
-    AudioSliderColors cols;
+    SliderColors cols;
     cols.border       = find_ngi_palette_color(ngi, 125, 110, 150);
     cols.bg           = find_ngi_palette_color(ngi, 0, 0, 0);
     cols.seg_inactive = find_ngi_palette_color(ngi, 35, 75, 40);
@@ -550,14 +578,6 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
     cols.fill_hov     = find_ngi_palette_color(ngi, 245, 220, 30);
     cols.thumb_norm   = find_ngi_palette_color(ngi, 200, 255, 200);
     cols.thumb_hov    = find_ngi_palette_color(ngi, 255, 255, 255);
-
-    const char *rows[5] = {
-        S_VOL_MASTER,
-        S_VOL_MUSIC,
-        S_VOL_EFFECTS,
-        S_VOL_VIDEO,
-        S_BACK
-    };
 
     int anim = *panim;
     DWORD last_anim_tick = GetTickCount();
@@ -580,12 +600,12 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
             my = (int)(short)HIWORD(glp);
             int crow = hit_test_wide_panel(mx, my, 5);
             if (crow >= 1 && crow <= 4) {
-                if (mx >= AUDIO_SLIDER_HIT_X0 && mx <= AUDIO_SLIDER_HIT_X1) {
+                if (mx >= spec->hit_x0 && mx <= spec->hit_x1) {
                     dragging_row = crow;
                     SetCapture(hwnd);
-                    update_audio_vol(vols, crow - 1, slider_x_to_pct(mx));
+                    update_slider_val(vals, crow - 1, slider_x_to_pct(spec, mx), spec, commit);
                 } else {
-                    update_audio_vol(vols, crow - 1, vols[crow - 1] + 5);
+                    update_slider_val(vals, crow - 1, vals[crow - 1] + spec->step_pct, spec, commit);
                 }
             } else if (crow == 5 || crow == 11) {
                 running = FALSE;
@@ -594,14 +614,14 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
 
         poll_submenu_mousemove(hwnd, &mx, &my);
         if (running && dragging_row >= 1 && dragging_row <= 4)
-            update_audio_vol(vols, dragging_row - 1, slider_x_to_pct(mx));
+            update_slider_val(vals, dragging_row - 1, slider_x_to_pct(spec, mx), spec, commit);
 
         if (PeekMessageA(&msg, NULL, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE)) {
             if (dragging_row >= 1 && dragging_row <= 4) {
                 LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
                 mx = (int)(short)LOWORD(glp);
                 my = (int)(short)HIWORD(glp);
-                update_audio_vol(vols, dragging_row - 1, slider_x_to_pct(mx));
+                update_slider_val(vals, dragging_row - 1, slider_x_to_pct(spec, mx), spec, commit);
                 dragging_row = 0;
                 ReleaseCapture();
             }
@@ -619,14 +639,16 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
                 my = (int)(short)HIWORD(glp);
                 int crow = hit_test_wide_panel(mx, my, 5);
                 if (crow >= 1 && crow <= 4)
-                    update_audio_vol(vols, crow - 1, vols[crow - 1] - 5);
+                    update_slider_val(vals, crow - 1, vals[crow - 1] - spec->step_pct, spec, commit);
                 else
                     running = FALSE;
             }
             if (running && PeekMessageA(&msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
                 int wdelta = (int)(short)HIWORD(msg.wParam);
                 if (hover >= 1 && hover <= 4 && wdelta != 0)
-                    update_audio_vol(vols, hover - 1, vols[hover - 1] + (wdelta > 0 ? 5 : -5));
+                    update_slider_val(vals, hover - 1,
+                                      vals[hover - 1] + (wdelta > 0 ? spec->step_pct : -spec->step_pct),
+                                      spec, commit);
             }
         }
 
@@ -639,16 +661,16 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
                 } else if (kmsg.message == WM_KEYDOWN &&
                            (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
                     if (hover >= 1 && hover <= 4) {
-                        int step = (kmsg.wParam == VK_RIGHT) ? 5 : -5;
-                        update_audio_vol(vols, hover - 1, vols[hover - 1] + step);
+                        int delta = (kmsg.wParam == VK_RIGHT) ? spec->step_pct : -spec->step_pct;
+                        update_slider_val(vals, hover - 1, vals[hover - 1] + delta, spec, commit);
                     }
                 }
             }
         }
 
-        draw_wide_panel_base(ngi, svrt, spr, anim, hover, S_CAT_AUDIO, rows, 5);
+        draw_wide_panel_base(ngi, svrt, spr, anim, hover, title, rows, 5);
         for (int r = 1; r <= 4; ++r)
-            draw_audio_slider(ngi, svrt, r, vols[r - 1], hover == r, &cols);
+            draw_slider_row(ngi, svrt, r, vals[r - 1], hover == r, spec, &cols);
         ngi->vrtFlush(svrt);
 
         DWORD now = GetTickCount();
@@ -666,6 +688,66 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
     *pmx = mx;
     *pmy = my;
     *panim = anim;
+}
+
+static void commit_audio_vols(const int vals[4])
+{
+    audio_bridge_set(vals[0], vals[1], vals[2], vals[3]);
+}
+
+static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                              int *pmx, int *pmy, int *panim)
+{
+    static const SliderSpec spec = {
+        280, 480, 272, 488, 492, 0, 100, 5, 10, 7
+    };
+    static const char *const rows[5] = {
+        S_VOL_MASTER,
+        S_VOL_MUSIC,
+        S_VOL_EFFECTS,
+        S_VOL_VIDEO,
+        S_BACK
+    };
+    int vols[4] = { 100, 100, 100, 100 };
+    audio_bridge_get(&vols[0], &vols[1], &vols[2], &vols[3]);
+    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_AUDIO, rows,
+                       vols, &spec, commit_audio_vols, pmx, pmy, panim);
+}
+
+static void commit_difficulty_vals(const int vals[4])
+{
+    DifficultyConfig cfg;
+    cfg.space_incoming = vals[0];
+    cfg.space_outgoing = vals[1];
+    cfg.walk_incoming  = vals[2];
+    cfg.walk_outgoing  = vals[3];
+    difficulty_set(&cfg);
+}
+
+static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                                   int *pmx, int *pmy, int *panim)
+{
+    static const SliderSpec spec = {
+        296, 476, 288, 484, 488,
+        DIFFICULTY_MIN_PCT, DIFFICULTY_MAX_PCT, DIFFICULTY_STEP_PCT, 6, 3
+    };
+    static const char *const rows[5] = {
+        S_DIFF_SPACE_IN,
+        S_DIFF_SPACE_OUT,
+        S_DIFF_WALK_IN,
+        S_DIFF_WALK_OUT,
+        S_BACK
+    };
+    DifficultyConfig cur;
+    difficulty_get(&cur);
+    int vals[4] = {
+        cur.space_incoming,
+        cur.space_outgoing,
+        cur.walk_incoming,
+        cur.walk_outgoing
+    };
+    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, rows,
+                       vals, &spec, commit_difficulty_vals, pmx, pmy, panim);
 }
 
 static void run_placeholder_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
@@ -768,7 +850,7 @@ static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr, int *
             } else if (crow == 3) {
                 run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_CONTROLS, &mx, &my, &anim);
             } else if (crow == 4) {
-                run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, &mx, &my, &anim);
+                run_difficulty_submenu(ngi, hwnd, spr, svrt, &mx, &my, &anim);
             } else if (crow == 5 || crow == 11) {
                 running = FALSE;
             }

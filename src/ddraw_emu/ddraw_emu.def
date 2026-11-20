@@ -3,3 +3,5 @@ EXPORTS
     DirectDrawCreate
     DirectDrawEnumerateA
     ParkanGetViewportRect
+    ParkanDifficultyGetConfig
+    ParkanDifficultySetConfig

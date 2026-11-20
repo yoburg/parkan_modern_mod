@@ -3,6 +3,7 @@ add_library(ddraw_emu SHARED
     cursor_fix.c
     crash_diag.c
     video_config.c
+    difficulty.c
     settings_menu.c
     ddraw_emu.def
 )

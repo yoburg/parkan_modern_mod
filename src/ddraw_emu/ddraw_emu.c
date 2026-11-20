@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "video_config.h"
+#include "difficulty.h"
 
 extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
 extern void cursor_fix_on_present(void);
@@ -1302,6 +1303,7 @@ HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pU
     crash_diag_init();
     video_config_init();
     settings_menu_install_hook();
+    difficulty_init();
 
     FakeDDState *st = (FakeDDState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDDState));
     FakeDD1 *dd1 = (FakeDD1 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDD1));
@@ -1336,7 +1338,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH)
         DisableThreadLibraryCalls(hinst);
-    else if (reason == DLL_PROCESS_DETACH)
+    else if (reason == DLL_PROCESS_DETACH) {
+        difficulty_shutdown();
         video_config_shutdown();
+    }
     return TRUE;
 }
