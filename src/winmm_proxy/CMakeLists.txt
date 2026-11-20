@@ -2,6 +2,7 @@ add_library(winmm_proxy SHARED
     winmm_proxy.c
     winmm_forwards.c
     heap_unify.c
+    audio_engine.c
     winmm_proxy.def
 )
 

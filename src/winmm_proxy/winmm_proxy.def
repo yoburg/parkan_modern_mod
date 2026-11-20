@@ -193,3 +193,7 @@ EXPORTS
     waveOutWrite=fwd_190 @192
     wid32Message=fwd_191 @193
     wod32Message=fwd_192 @194
+    ParkanAudioGetConfig
+    ParkanAudioSetConfig
+    ParkanAudioSetCreateRole
+    ParkanAudioGetVideoVolumeDb

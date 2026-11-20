@@ -12,12 +12,14 @@
 #define _WINMM_
 #include <windows.h>
 #include <mmsystem.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "audio_engine.h"
 
 #define VIRTUAL_CD_DEVICE_ID 1
 #define CD_TOTAL_TRACKS      7
-#define CHUNK_BYTES          (44100 * 4 / 10) /* ~100 мс на буфер */
+#define CHUNK_BYTES          (44100 * 4 / 25) /* 40 мс на буфер (быстрый отклик громкости) */
 
 /* Системная winmm.dll и указатели на внутренние функции */
 extern void winmm_init_forwards(HMODULE sys_winmm);
@@ -111,6 +113,51 @@ static BOOL parse_wav_header(HANDLE fh, WAVEFORMATEX *fmt, DWORD *data_size)
     }
 }
 
+static void apply_pcm_gain(BYTE *data, DWORD bytes, WORD bits_per_sample, LONG gain_q16)
+{
+    if (!data || bytes == 0 || gain_q16 >= 65536)
+        return;
+    if (gain_q16 <= 0) {
+        FillMemory(data, bytes, (bits_per_sample == 8) ? 0x80 : 0x00);
+        return;
+    }
+    if (bits_per_sample == 16) {
+        int16_t *samples = (int16_t *)data;
+        DWORD count = bytes / 2u;
+        for (DWORD i = 0; i < count; ++i) {
+            int32_t v = ((int32_t)samples[i] * gain_q16) >> 16;
+            if (v > 32767) v = 32767;
+            else if (v < -32768) v = -32768;
+            samples[i] = (int16_t)v;
+        }
+    } else if (bits_per_sample == 8) {
+        for (DWORD i = 0; i < bytes; ++i) {
+            int32_t v = ((((int32_t)data[i] - 128) * gain_q16) >> 16) + 128;
+            if (v > 255) v = 255;
+            else if (v < 0) v = 0;
+            data[i] = (BYTE)v;
+        }
+    }
+}
+
+static BOOL submit_wav_chunk(HANDLE fh, HWAVEOUT wo, BYTE *buf, WAVEHDR *hdr,
+                             DWORD *remaining, WORD bits_per_sample)
+{
+    DWORD to_read = (*remaining < CHUNK_BYTES) ? *remaining : CHUNK_BYTES;
+    DWORD rd = 0;
+    if (to_read > 0 && ReadFile(fh, buf, to_read, &rd, NULL) && rd > 0) {
+        *remaining -= rd;
+        apply_pcm_gain(buf, rd, bits_per_sample, audio_engine_get_music_gain_q16());
+        ZeroMemory(hdr, sizeof(*hdr));
+        hdr->lpData = (LPSTR)buf;
+        hdr->dwBufferLength = rd;
+        p_waveOutPrepareHeader(wo, hdr, sizeof(WAVEHDR));
+        p_waveOutWrite(wo, hdr, sizeof(WAVEHDR));
+        return TRUE;
+    }
+    return FALSE;
+}
+
 typedef struct {
     int  track;
     HWND notify_hwnd;
@@ -162,17 +209,8 @@ static DWORD WINAPI play_thread_proc(LPVOID param)
 
     BOOL stopped = FALSE;
     for (int i = 0; i < 2; ++i) {
-        hdr[i].lpData = (LPSTR)buf[i];
-        DWORD to_read = remaining < CHUNK_BYTES ? remaining : CHUNK_BYTES;
-        DWORD rd = 0;
-        if (to_read > 0 && ReadFile(fh, buf[i], to_read, &rd, NULL) && rd > 0) {
-            remaining -= rd;
-            hdr[i].dwBufferLength = rd;
-            p_waveOutPrepareHeader(wo, &hdr[i], sizeof(WAVEHDR));
-            p_waveOutWrite(wo, &hdr[i], sizeof(WAVEHDR));
-        } else {
+        if (!submit_wav_chunk(fh, wo, buf[i], &hdr[i], &remaining, wfx.wBitsPerSample))
             hdr[i].dwFlags = WHDR_DONE;
-        }
     }
 
     HANDLE waits[2] = { g_stop_event, done_evt };
@@ -187,17 +225,8 @@ static DWORD WINAPI play_thread_proc(LPVOID param)
             if (hdr[i].dwFlags & WHDR_DONE) {
                 if (hdr[i].dwFlags & WHDR_PREPARED)
                     p_waveOutUnprepareHeader(wo, &hdr[i], sizeof(WAVEHDR));
-                DWORD to_read = remaining < CHUNK_BYTES ? remaining : CHUNK_BYTES;
-                DWORD rd = 0;
-                if (to_read > 0 && ReadFile(fh, buf[i], to_read, &rd, NULL) && rd > 0) {
-                    remaining -= rd;
-                    ZeroMemory(&hdr[i], sizeof(WAVEHDR));
-                    hdr[i].lpData = (LPSTR)buf[i];
-                    hdr[i].dwBufferLength = rd;
-                    p_waveOutPrepareHeader(wo, &hdr[i], sizeof(WAVEHDR));
-                    p_waveOutWrite(wo, &hdr[i], sizeof(WAVEHDR));
+                if (submit_wav_chunk(fh, wo, buf[i], &hdr[i], &remaining, wfx.wBitsPerSample))
                     any_pending = TRUE;
-                }
             } else if (hdr[i].dwFlags & WHDR_PREPARED) {
                 any_pending = TRUE;
             }
@@ -298,12 +327,14 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         char *slash = strrchr(g_exe_dir, '\\');
         if (slash)
             *slash = '\0';
+        audio_engine_init(g_exe_dir);
         load_sys_winmm();
     } else if (reason == DLL_PROCESS_DETACH) {
         if (reserved == NULL) {
             EnterCriticalSection(&g_cs);
             stop_playback_locked();
             LeaveCriticalSection(&g_cs);
+            audio_engine_shutdown();
             if (g_stop_event)
                 CloseHandle(g_stop_event);
             DeleteCriticalSection(&g_cs);

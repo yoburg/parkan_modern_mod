@@ -5,7 +5,7 @@
  * с категориями (Видео, Аудио, Управление, Сложность) и реализует в разделе «Видео»
  * выбор разрешения экрана (от 640x480 до 4K), соотношения сторон (4:3, 16:9, 21:9)
  * и режима отображения (Оконный, Оконный без рамок, Полноэкранный) с сохранением
- * в parkan_video.ini и немедленным применением через NGI32.DLL / ddraw_emu.
+ * в setting.ini и немедленным применением через NGI32.DLL / ddraw_emu.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -43,6 +43,10 @@ extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const B
 #define S_CAT_AUDIO      "\xC0\xF3\xE4\xE8\xEE" /* Аудио */
 #define S_CAT_CONTROLS   "\xD3\xEF\xF0\xE0\xE2\xEB\xE5\xED\xE8\xE5" /* Управление */
 #define S_CAT_DIFFICULTY "\xD1\xEB\xEE\xE6\xED\xEE\xF1\xF2\xFC" /* Сложность */
+#define S_VOL_MASTER     "\xCE\xE1\xF9\xE0\xFF \xE3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC" /* Общая громкость */
+#define S_VOL_MUSIC      "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xEC\xF3\xE7\xFB\xEA\xE8" /* Громкость музыки */
+#define S_VOL_EFFECTS    "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xFD\xF4\xF4\xE5\xEA\xF2\xEE\xE2" /* Громкость эффектов */
+#define S_VOL_VIDEO      "\xC3\xF0\xEE\xEC\xEA\xEE\xF1\xF2\xFC \xE2\xE8\xE4\xE5\xEE\xF0\xEE\xEB\xE8\xEA\xEE\xE2" /* Громкость видеороликов */
 
 /* --- Адреса глобальных переменных и внутренних функций PARKAN.EXE --- */
 #define G_SPRITES        ((void **)0x0044F460u)
@@ -143,6 +147,7 @@ typedef struct {
     void   (__stdcall *vrtUnbind)(void *vrt);
     void   (__stdcall *ngiFree)(void *ptr);
     void   (__stdcall *ngiShiftNgbOrigin)(void *ngb, int dx, int dy);
+    const PALETTEENTRY *(__stdcall *ngiGetPalette)(void);
 } NgiApi;
 
 static BOOL load_ngi_api(NgiApi *api)
@@ -165,11 +170,13 @@ static BOOL load_ngi_api(NgiApi *api)
     api->vrtUnbind         = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)2);
     api->ngiFree           = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)45);
     api->ngiShiftNgbOrigin = (void  (__stdcall *)(void *, int, int))GetProcAddress(ngi, (LPCSTR)34);
+    api->ngiGetPalette     = (const PALETTEENTRY *(__stdcall *)(void))GetProcAddress(ngi, (LPCSTR)55);
 
     return api->rsOpenLib && api->rsLoad && api->rsCloseLib &&
            api->vrtBind && api->vrtRectangle && api->vrtSetOrigin &&
            api->vrtPutNgb && api->vrtTextOut && api->vrtFlush &&
-           api->vrtUnbind && api->ngiFree && api->ngiShiftNgbOrigin;
+           api->vrtUnbind && api->ngiFree && api->ngiShiftNgbOrigin &&
+           api->ngiGetPalette;
 }
 
 static int hit_test_rects(int x, int y, const RECT *rects)
@@ -259,9 +266,9 @@ static int hit_test_wide_panel(int mx, int my, int row_count)
     return 0;
 }
 
-static void draw_wide_panel_frame(const NgiApi *ngi, void *svrt, void **spr,
-                                  int anim, int hover, const char *title,
-                                  const char *const *rows, int row_count)
+static void draw_wide_panel_base(const NgiApi *ngi, void *svrt, void **spr,
+                                 int anim, int hover, const char *title,
+                                 const char *const *rows, int row_count)
 {
     ngi->vrtPutNgb(svrt, spr[28]);
 
@@ -286,7 +293,13 @@ static void draw_wide_panel_frame(const NgiApi *ngi, void *svrt, void **spr,
             ngi->vrtTextOut(svrt, G_FONT_NORM, rows[r - 1], len, 110, y);
         }
     }
+}
 
+static void draw_wide_panel_frame(const NgiApi *ngi, void *svrt, void **spr,
+                                  int anim, int hover, const char *title,
+                                  const char *const *rows, int row_count)
+{
+    draw_wide_panel_base(ngi, svrt, spr, anim, hover, title, rows, row_count);
     ngi->vrtFlush(svrt);
 }
 
@@ -389,6 +402,272 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
     *panim = anim;
 }
 
+#define AUDIO_SLIDER_X0     280
+#define AUDIO_SLIDER_X1     480
+#define AUDIO_SLIDER_HIT_X0 272
+#define AUDIO_SLIDER_HIT_X1 488
+#define AUDIO_PCT_X         492
+
+typedef struct {
+    int border;
+    int bg;
+    int seg_inactive;
+    int fill_norm;
+    int fill_hov;
+    int thumb_norm;
+    int thumb_hov;
+} AudioSliderColors;
+
+typedef void (WINAPI *FnAudioGetConfig)(int *, int *, int *, int *);
+typedef void (WINAPI *FnAudioSetConfig)(int, int, int, int);
+
+static void resolve_audio_bridge(FnAudioGetConfig *out_get, FnAudioSetConfig *out_set)
+{
+    static BOOL s_checked = FALSE;
+    static FnAudioGetConfig s_get = NULL;
+    static FnAudioSetConfig s_set = NULL;
+    if (!s_checked) {
+        HMODULE wm = GetModuleHandleA("winmm.dll");
+        if (!wm)
+            wm = GetModuleHandleA("WINMM.DLL");
+        if (wm) {
+            s_get = (FnAudioGetConfig)GetProcAddress(wm, "ParkanAudioGetConfig");
+            s_set = (FnAudioSetConfig)GetProcAddress(wm, "ParkanAudioSetConfig");
+            s_checked = TRUE;
+        }
+    }
+    if (out_get) *out_get = s_get;
+    if (out_set) *out_set = s_set;
+}
+
+static void audio_bridge_get(int *master, int *music, int *effects, int *video)
+{
+    FnAudioGetConfig pget = NULL;
+    resolve_audio_bridge(&pget, NULL);
+    if (pget) {
+        pget(master, music, effects, video);
+    } else {
+        if (master)  *master  = 100;
+        if (music)   *music   = 100;
+        if (effects) *effects = 100;
+        if (video)   *video   = 100;
+    }
+}
+
+static void audio_bridge_set(int master, int music, int effects, int video)
+{
+    FnAudioSetConfig pset = NULL;
+    resolve_audio_bridge(NULL, &pset);
+    if (pset)
+        pset(master, music, effects, video);
+}
+
+static int find_ngi_palette_color(const NgiApi *ngi, BYTE r, BYTE g, BYTE b)
+{
+    const PALETTEENTRY *pal = ngi->ngiGetPalette ? ngi->ngiGetPalette() : NULL;
+    if (!pal)
+        return 0x10000 | 15;
+    int best_idx = 15;
+    DWORD best_dist = 0xFFFFFFFFu;
+    for (int i = 0; i < 256; ++i) {
+        int dr = (int)pal[i].peRed - (int)r;
+        int dg = (int)pal[i].peGreen - (int)g;
+        int db = (int)pal[i].peBlue - (int)b;
+        DWORD d = (DWORD)(dr * dr + dg * dg + db * db);
+        if (d < best_dist) {
+            best_dist = d;
+            best_idx = i;
+            if (d == 0)
+                break;
+        }
+    }
+    return 0x10000 | best_idx;
+}
+
+static int slider_x_to_pct(int mx)
+{
+    if (mx <= AUDIO_SLIDER_X0)
+        return 0;
+    int step = (mx - AUDIO_SLIDER_X0 + 5) / 10;
+    if (step > 20)
+        step = 20;
+    return step * 5;
+}
+
+static void update_audio_vol(int vols[4], int idx, int next_val)
+{
+    if (idx < 0 || idx > 3)
+        return;
+    if (next_val < 0) next_val = 0;
+    if (next_val > 100) next_val = 100;
+    next_val = ((next_val + 2) / 5) * 5;
+    if (vols[idx] != next_val) {
+        vols[idx] = next_val;
+        audio_bridge_set(vols[0], vols[1], vols[2], vols[3]);
+    }
+}
+
+static void draw_audio_slider(const NgiApi *ngi, void *svrt, int row_1based, int pct,
+                              BOOL is_hovered, const AudioSliderColors *cols)
+{
+    int row_top = 113 + (row_1based - 1) * 17;
+    ngi->vrtRectangle(svrt, cols->border, 278, row_top + 2, 482, row_top + 12);
+    ngi->vrtRectangle(svrt, cols->bg,     279, row_top + 3, 481, row_top + 11);
+
+    int active_segs = pct / 5;
+    int fill_col = is_hovered ? cols->fill_hov : cols->fill_norm;
+    for (int i = 0; i < 20; ++i) {
+        int sx0 = 281 + i * 10;
+        int sx1 = sx0 + 7;
+        if (i < active_segs)
+            ngi->vrtRectangle(svrt, fill_col, sx0, row_top + 4, sx1, row_top + 10);
+        else
+            ngi->vrtRectangle(svrt, cols->seg_inactive, sx0, row_top + 5, sx1, row_top + 9);
+    }
+
+    int thumb_x = AUDIO_SLIDER_X0 + pct * 2;
+    int thumb_col = is_hovered ? cols->thumb_hov : cols->thumb_norm;
+    ngi->vrtRectangle(svrt, thumb_col, thumb_x - 2, row_top + 1, thumb_x + 2, row_top + 13);
+
+    char pct_text[16];
+    _snprintf_s(pct_text, sizeof(pct_text), _TRUNCATE, "%3d%%", pct);
+    ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
+                    pct_text, (int)strlen(pct_text),
+                    AUDIO_PCT_X, 116 + (row_1based - 1) * 17);
+}
+
+static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
+                              int *pmx, int *pmy, int *panim)
+{
+    int vols[4] = { 100, 100, 100, 100 };
+    audio_bridge_get(&vols[0], &vols[1], &vols[2], &vols[3]);
+
+    AudioSliderColors cols;
+    cols.border       = find_ngi_palette_color(ngi, 125, 110, 150);
+    cols.bg           = find_ngi_palette_color(ngi, 0, 0, 0);
+    cols.seg_inactive = find_ngi_palette_color(ngi, 35, 75, 40);
+    cols.fill_norm    = find_ngi_palette_color(ngi, 40, 220, 40);
+    cols.fill_hov     = find_ngi_palette_color(ngi, 245, 220, 30);
+    cols.thumb_norm   = find_ngi_palette_color(ngi, 200, 255, 200);
+    cols.thumb_hov    = find_ngi_palette_color(ngi, 255, 255, 255);
+
+    const char *rows[5] = {
+        S_VOL_MASTER,
+        S_VOL_MUSIC,
+        S_VOL_EFFECTS,
+        S_VOL_VIDEO,
+        S_BACK
+    };
+
+    int anim = *panim;
+    DWORD last_anim_tick = GetTickCount();
+    int mx = *pmx, my = *pmy;
+    int dragging_row = 0;
+    BOOL running = TRUE;
+
+    while (running) {
+        poll_non_input_messages();
+
+        MSG msg;
+        if (PeekMessageA(&msg, NULL, WM_CAPTURECHANGED, WM_CAPTURECHANGED, PM_REMOVE)) {
+            if ((HWND)msg.lParam != hwnd)
+                dragging_row = 0;
+        }
+
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int crow = hit_test_wide_panel(mx, my, 5);
+            if (crow >= 1 && crow <= 4) {
+                if (mx >= AUDIO_SLIDER_HIT_X0 && mx <= AUDIO_SLIDER_HIT_X1) {
+                    dragging_row = crow;
+                    SetCapture(hwnd);
+                    update_audio_vol(vols, crow - 1, slider_x_to_pct(mx));
+                } else {
+                    update_audio_vol(vols, crow - 1, vols[crow - 1] + 5);
+                }
+            } else if (crow == 5 || crow == 11) {
+                running = FALSE;
+            }
+        }
+
+        poll_submenu_mousemove(hwnd, &mx, &my);
+        if (running && dragging_row >= 1 && dragging_row <= 4)
+            update_audio_vol(vols, dragging_row - 1, slider_x_to_pct(mx));
+
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE)) {
+            if (dragging_row >= 1 && dragging_row <= 4) {
+                LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+                mx = (int)(short)LOWORD(glp);
+                my = (int)(short)HIWORD(glp);
+                update_audio_vol(vols, dragging_row - 1, slider_x_to_pct(mx));
+                dragging_row = 0;
+                ReleaseCapture();
+            }
+        }
+
+        int hover = (dragging_row >= 1 && dragging_row <= 4)
+                    ? dragging_row
+                    : hit_test_wide_panel(mx, my, 5);
+        G_MENU_HOVER = (DWORD)hover;
+
+        if (running && !dragging_row) {
+            if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
+                LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+                mx = (int)(short)LOWORD(glp);
+                my = (int)(short)HIWORD(glp);
+                int crow = hit_test_wide_panel(mx, my, 5);
+                if (crow >= 1 && crow <= 4)
+                    update_audio_vol(vols, crow - 1, vols[crow - 1] - 5);
+                else
+                    running = FALSE;
+            }
+            if (running && PeekMessageA(&msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
+                int wdelta = (int)(short)HIWORD(msg.wParam);
+                if (hover >= 1 && hover <= 4 && wdelta != 0)
+                    update_audio_vol(vols, hover - 1, vols[hover - 1] + (wdelta > 0 ? 5 : -5));
+            }
+        }
+
+        if (running) {
+            MSG kmsg;
+            while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
+                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    running = FALSE;
+                    break;
+                } else if (kmsg.message == WM_KEYDOWN &&
+                           (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
+                    if (hover >= 1 && hover <= 4) {
+                        int step = (kmsg.wParam == VK_RIGHT) ? 5 : -5;
+                        update_audio_vol(vols, hover - 1, vols[hover - 1] + step);
+                    }
+                }
+            }
+        }
+
+        draw_wide_panel_base(ngi, svrt, spr, anim, hover, S_CAT_AUDIO, rows, 5);
+        for (int r = 1; r <= 4; ++r)
+            draw_audio_slider(ngi, svrt, r, vols[r - 1], hover == r, &cols);
+        ngi->vrtFlush(svrt);
+
+        DWORD now = GetTickCount();
+        if (now - last_anim_tick >= 80u) {
+            anim = (anim + 1) % 3;
+            last_anim_tick = now;
+        }
+        Sleep(16);
+        poll_cd_music(hwnd);
+    }
+
+    if (dragging_row != 0)
+        ReleaseCapture();
+
+    *pmx = mx;
+    *pmy = my;
+    *panim = anim;
+}
+
 static void run_placeholder_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *svrt,
                                     const char *title, int *pmx, int *pmy, int *panim)
 {
@@ -485,7 +764,7 @@ static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr, int *
                 run_video_submenu(ngi, hwnd, spr, svrt, &mx, &my, &anim);
                 hwnd = G_MAIN_HWND;
             } else if (crow == 2) {
-                run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_AUDIO, &mx, &my, &anim);
+                run_audio_submenu(ngi, hwnd, spr, svrt, &mx, &my, &anim);
             } else if (crow == 3) {
                 run_placeholder_submenu(ngi, hwnd, spr, svrt, S_CAT_CONTROLS, &mx, &my, &anim);
             } else if (crow == 4) {

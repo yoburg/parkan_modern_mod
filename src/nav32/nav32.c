@@ -295,13 +295,27 @@ static void audio_ring_init(const NavVideo *self, NavAudioRing *ring)
     DSBUFFERDESC desc;
     ZeroMemory(&desc, sizeof(desc));
     desc.dwSize        = sizeof(desc);
-    desc.dwFlags       = DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2;
+    desc.dwFlags       = DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_CTRLVOLUME;
     desc.dwBufferBytes = buf_bytes;
     desc.lpwfxFormat   = &wfx;
 
+    typedef void (WINAPI *FnSetRole)(int);
+    typedef LONG (WINAPI *FnGetVideoDb)(void);
+    HMODULE wm = GetModuleHandleA("winmm.dll");
+    FnSetRole set_role = wm ? (FnSetRole)GetProcAddress(wm, "ParkanAudioSetCreateRole") : NULL;
+    FnGetVideoDb get_video_db = (!set_role && wm) ? (FnGetVideoDb)GetProcAddress(wm, "ParkanAudioGetVideoVolumeDb") : NULL;
+
+    if (set_role)
+        set_role(1);
     IDirectSoundBuffer *dsb = NULL;
-    if (FAILED(IDirectSound_CreateSoundBuffer(self->lpDS, &desc, &dsb, NULL)) || !dsb)
+    HRESULT create_hr = IDirectSound_CreateSoundBuffer(self->lpDS, &desc, &dsb, NULL);
+    if (set_role)
+        set_role(0);
+    if (FAILED(create_hr) || !dsb)
         return;
+
+    if (get_video_db)
+        IDirectSoundBuffer_SetVolume(dsb, get_video_db());
 
     ring->buf       = dsb;
     ring->buf_bytes = buf_bytes;

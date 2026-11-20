@@ -25,7 +25,7 @@ static BOOL        g_init = FALSE;
 static BOOL        g_applying = FALSE;
 static BOOL        g_in_exclusive_fs = FALSE;
 static char        g_fs_device[32] = {0};
-static char        g_ini_path[MAX_PATH] = "parkan_video.ini";
+static char        g_ini_path[MAX_PATH] = "setting.ini";
 
 static void ensure_dpi_aware(void)
 {
@@ -49,7 +49,7 @@ static void init_ini_path(void)
         char *slash = strrchr(exe, '\\');
         if (slash) {
             *(slash + 1) = '\0';
-            _snprintf_s(g_ini_path, sizeof(g_ini_path), _TRUNCATE, "%sparkan_video.ini", exe);
+            _snprintf_s(g_ini_path, sizeof(g_ini_path), _TRUNCATE, "%ssetting.ini", exe);
         }
     }
 }
