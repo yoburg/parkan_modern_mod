@@ -13,6 +13,12 @@
 #include <ddraw.h>
 #include <stdlib.h>
 #include <string.h>
+#include "video_config.h"
+
+extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
+extern void cursor_fix_on_present(void);
+extern void crash_diag_init(void);
+extern void settings_menu_install_hook(void);
 
 typedef struct FakeDDState FakeDDState;
 typedef struct FakeSurface FakeSurface;
@@ -53,11 +59,14 @@ struct FakePalette {
 
 struct FakeClipper {
     const IDirectDrawClipperVtbl *lpVtbl;
-    LONG ref;
-    HWND hwnd;
-    RECT last_rc;
-    BOOL has_rc;
+    LONG         ref;
+    FakeDDState *st;
+    HWND         hwnd;
+    RECT         last_rc;
+    BOOL         has_rc;
 };
+
+static FakeDDState *g_active_dd = NULL;
 
 struct FakeSurface {
     const IDirectDrawSurface3Vtbl *lpVtbl; /* префикс совместим с IDirectDrawSurface/2/3 */
@@ -108,30 +117,6 @@ static void fill_pixel_format(DDPIXELFORMAT *pf, DWORD bpp)
         pf->dwGBitMask = 0x0000FF00;
         pf->dwBBitMask = 0x000000FF;
     }
-}
-
-static void adjust_game_window(HWND hwnd, DWORD w, DWORD h)
-{
-    if (!hwnd || !IsWindow(hwnd) || w == 0 || h == 0)
-        return;
-
-    LONG style = GetWindowLongA(hwnd, GWL_STYLE);
-    style &= ~(WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX);
-    style |= WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
-    SetWindowLongA(hwnd, GWL_STYLE, style);
-
-    RECT rc = { 0, 0, (LONG)w, (LONG)h };
-    AdjustWindowRectEx(&rc, (DWORD)style, FALSE, (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
-    int win_w = rc.right - rc.left;
-    int win_h = rc.bottom - rc.top;
-    int scr_w = GetSystemMetrics(SM_CXSCREEN);
-    int scr_h = GetSystemMetrics(SM_CYSCREEN);
-    int x = (scr_w - win_w) / 2;
-    int y = (scr_h - win_h) / 2;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-
-    SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, win_w, win_h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
 static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
@@ -187,7 +172,6 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
 
 static void present_surface(FakeSurface *s)
 {
-    extern void cursor_fix_on_present(void);
     cursor_fix_on_present();
 
     if (!s || !s->is_primary || !s->pixels)
@@ -216,12 +200,25 @@ static void present_surface(FakeSurface *s)
         convert_surface_to_bgra(s, st->conv_buf);
         HDC hdc = GetDC(hwnd);
         if (hdc) {
-            RECT cr;
+            RECT cr = { 0, 0, (LONG)w, (LONG)h };
             GetClientRect(hwnd, &cr);
-            int cw = cr.right - cr.left;
-            int ch = cr.bottom - cr.top;
-            if (cw <= 0) cw = (int)w;
-            if (ch <= 0) ch = (int)h;
+            RECT vp;
+            video_config_get_viewport(hwnd, &vp);
+            int vp_x = vp.left;
+            int vp_y = vp.top;
+            int vp_w = vp.right - vp.left;
+            int vp_h = vp.bottom - vp.top;
+            if (vp_w <= 0) vp_w = (int)w;
+            if (vp_h <= 0) vp_h = (int)h;
+
+            if (vp_x > 0)
+                PatBlt(hdc, 0, 0, vp_x, cr.bottom, BLACKNESS);
+            if (vp.right < cr.right)
+                PatBlt(hdc, vp.right, 0, cr.right - vp.right, cr.bottom, BLACKNESS);
+            if (vp_y > 0)
+                PatBlt(hdc, vp_x, 0, vp_w, vp_y, BLACKNESS);
+            if (vp.bottom < cr.bottom)
+                PatBlt(hdc, vp_x, vp.bottom, vp_w, cr.bottom - vp.bottom, BLACKNESS);
 
             BITMAPINFO bmi = {0};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -231,17 +228,76 @@ static void present_surface(FakeSurface *s)
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
 
-            if (cw == (int)w && ch == (int)h) {
-                SetDIBitsToDevice(hdc, 0, 0, w, h, 0, 0, 0, h, st->conv_buf, &bmi, DIB_RGB_COLORS);
+            if (vp_w == (int)w && vp_h == (int)h) {
+                SetDIBitsToDevice(hdc, vp_x, vp_y, w, h, 0, 0, 0, h, st->conv_buf, &bmi, DIB_RGB_COLORS);
             } else {
                 SetStretchBltMode(hdc, COLORONCOLOR);
-                StretchDIBits(hdc, 0, 0, cw, ch, 0, 0, (int)w, (int)h,
+                StretchDIBits(hdc, vp_x, vp_y, vp_w, vp_h, 0, 0, (int)w, (int)h,
                               st->conv_buf, &bmi, DIB_RGB_COLORS, SRCCOPY);
             }
             ReleaseDC(hwnd, hdc);
         }
     }
     LeaveCriticalSection(&st->cs);
+}
+
+void ddraw_emu_refresh_present(void)
+{
+    if (g_active_dd && g_active_dd->primary)
+        present_surface(g_active_dd->primary);
+}
+
+BOOL ddraw_emu_capture_primary_rect(int x, int y, int w, int h, BYTE *out_buf, size_t cap)
+{
+    if (!g_active_dd || !g_active_dd->primary || !out_buf || w <= 0 || h <= 0)
+        return FALSE;
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    DWORD bpp_bytes = p->desc.ddpfPixelFormat.dwRGBBitCount / 8;
+    if (bpp_bytes == 0 || !p->pixels)
+        return FALSE;
+    if (x < 0 || y < 0 ||
+        (DWORD)(x + w) > p->desc.dwWidth ||
+        (DWORD)(y + h) > p->desc.dwHeight)
+        return FALSE;
+
+    size_t row_bytes = (size_t)w * bpp_bytes;
+    if (row_bytes * (size_t)h > cap)
+        return FALSE;
+
+    EnterCriticalSection(&st->cs);
+    for (int row = 0; row < h; ++row) {
+        memcpy(out_buf + (size_t)row * row_bytes,
+               p->pixels + (size_t)(y + row) * p->pitch + (size_t)x * bpp_bytes,
+               row_bytes);
+    }
+    LeaveCriticalSection(&st->cs);
+    return TRUE;
+}
+
+void ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const BYTE *in_buf)
+{
+    if (!g_active_dd || !g_active_dd->primary || !in_buf || w <= 0 || h <= 0)
+        return;
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    DWORD bpp_bytes = p->desc.ddpfPixelFormat.dwRGBBitCount / 8;
+    if (bpp_bytes == 0 || !p->pixels)
+        return;
+    if (x < 0 || y < 0 ||
+        (DWORD)(x + w) > p->desc.dwWidth ||
+        (DWORD)(y + h) > p->desc.dwHeight)
+        return;
+
+    size_t row_bytes = (size_t)w * bpp_bytes;
+    EnterCriticalSection(&st->cs);
+    for (int row = 0; row < h; ++row) {
+        memcpy(p->pixels + (size_t)(y + row) * p->pitch + (size_t)x * bpp_bytes,
+               in_buf + (size_t)row * row_bytes,
+               row_bytes);
+    }
+    LeaveCriticalSection(&st->cs);
+    present_surface(p);
 }
 
 /* ==================== FakePalette ==================== */
@@ -341,18 +397,15 @@ static void clipper_calc_screen_rc(FakeClipper *c, RECT *out, DWORD *nrects)
     SetRectEmpty(out);
     *nrects = 0;
     if (c->hwnd && IsWindow(c->hwnd) && !IsIconic(c->hwnd)) {
-        RECT cr = {0};
-        if (GetClientRect(c->hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
-            POINT tl = { cr.left, cr.top };
-            POINT br = { cr.right, cr.bottom };
-            ClientToScreen(c->hwnd, &tl);
-            ClientToScreen(c->hwnd, &br);
-            out->left = tl.x;
-            out->top = tl.y;
-            out->right = br.x;
-            out->bottom = br.y;
-            *nrects = 1;
-        }
+        DWORD gw = (c->st && c->st->width)  ? c->st->width  : 640;
+        DWORD gh = (c->st && c->st->height) ? c->st->height : 480;
+        POINT tl = { 0, 0 };
+        ClientToScreen(c->hwnd, &tl);
+        out->left   = tl.x;
+        out->top    = tl.y;
+        out->right  = tl.x + (LONG)gw;
+        out->bottom = tl.y + (LONG)gh;
+        *nrects = 1;
     }
 }
 
@@ -482,6 +535,8 @@ static ULONG WINAPI surf_Release(IDirectDrawSurface2 *This)
     FakeSurface *s = (FakeSurface *)This;
     LONG r = InterlockedDecrement(&s->ref);
     if (r == 0) {
+        if (s->is_primary && s->st && s->st->primary == s)
+            s->st->primary = NULL;
         if (s->backbuffer)
             s->backbuffer->lpVtbl->Release((IDirectDrawSurface3 *)s->backbuffer);
         if (s->palette)
@@ -908,6 +963,8 @@ static const IDirectDrawSurface3Vtbl g_surf_vtbl = {
 static void dd_release_state(FakeDDState *st)
 {
     if (InterlockedDecrement(&st->ref) == 0) {
+        if (g_active_dd == st)
+            g_active_dd = NULL;
         DeleteCriticalSection(&st->cs);
         HeapFree(GetProcessHeap(), 0, st->conv_buf);
         HeapFree(GetProcessHeap(), 0, st);
@@ -985,11 +1042,12 @@ static HRESULT WINAPI dd_Compact(IDirectDraw *This) { (void)This; return DD_OK; 
 
 static HRESULT WINAPI dd_CreateClipper(IDirectDraw *This, DWORD flags, LPDIRECTDRAWCLIPPER *out, IUnknown *unk)
 {
-    (void)This; (void)flags; (void)unk;
+    (void)flags; (void)unk;
     if (!out) return DDERR_INVALIDPARAMS;
     FakeClipper *c = (FakeClipper *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeClipper));
     c->lpVtbl = &g_clip_vtbl;
     c->ref = 1;
+    c->st = ((FakeDD1 *)This)->st;
     *out = (LPDIRECTDRAWCLIPPER)c;
     return DD_OK;
 }
@@ -1164,16 +1222,15 @@ static HRESULT WINAPI dd_RestoreDisplayMode(IDirectDraw *This)
     return DD_OK;
 }
 
-extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
-
 static HRESULT WINAPI dd_SetCooperativeLevel(IDirectDraw *This, HWND hwnd, DWORD flags)
 {
     FakeDDState *st = ((FakeDD1 *)This)->st;
     st->hwnd = hwnd;
     st->coop_flags = flags;
-    if (hwnd && st->width && st->height)
-        adjust_game_window(hwnd, st->width, st->height);
+    g_active_dd = st;
     cursor_fix_attach(hwnd, st->width, st->height);
+    if (hwnd && st->width && st->height)
+        video_config_apply(hwnd);
     return DD_OK;
 }
 
@@ -1183,8 +1240,8 @@ static HRESULT WINAPI dd1_SetDisplayMode(IDirectDraw *This, DWORD w, DWORD h, DW
     st->width = w;
     st->height = h;
     st->bpp = bpp;
-    adjust_game_window(st->hwnd, w, h);
     cursor_fix_attach(st->hwnd, w, h);
+    video_config_apply(st->hwnd);
     return DD_OK;
 }
 
@@ -1195,8 +1252,8 @@ static HRESULT WINAPI dd2_SetDisplayMode(IDirectDraw2 *This, DWORD w, DWORD h, D
     st->width = w;
     st->height = h;
     st->bpp = bpp;
-    adjust_game_window(st->hwnd, w, h);
     cursor_fix_attach(st->hwnd, w, h);
+    video_config_apply(st->hwnd);
     return DD_OK;
 }
 
@@ -1237,14 +1294,14 @@ static const IDirectDraw2Vtbl g_dd2_vtbl = {
 
 /* ==================== Экспортируемые точки входа ==================== */
 
-void crash_diag_init(void);
-
 HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pUnkOuter)
 {
     (void)lpGUID;
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!lplpDD) return DDERR_INVALIDPARAMS;
     crash_diag_init();
+    video_config_init();
+    settings_menu_install_hook();
 
     FakeDDState *st = (FakeDDState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDDState));
     FakeDD1 *dd1 = (FakeDD1 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDD1));
@@ -1258,6 +1315,7 @@ HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pU
     st->height = 480;
     st->bpp = 16;
     InitializeCriticalSection(&st->cs);
+    g_active_dd = st;
 
     dd1->lpVtbl = &g_dd1_vtbl;
     dd1->ref = 1;
@@ -1271,4 +1329,14 @@ HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA lpCallback, LPVOID lpConte
     if (!lpCallback) return DDERR_INVALIDPARAMS;
     lpCallback(NULL, "display", "Parkan Win11 Software DirectDraw", lpContext);
     return DD_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH)
+        DisableThreadLibraryCalls(hinst);
+    else if (reason == DLL_PROCESS_DETACH)
+        video_config_shutdown();
+    return TRUE;
 }

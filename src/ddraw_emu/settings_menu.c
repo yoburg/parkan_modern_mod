@@ -1,0 +1,695 @@
+/*
+ * Расширение системного Escape-меню PARKAN.EXE и нативное сабменю «Настройки».
+ *
+ * Патчит вход в функцию Escape-меню (0x004058D0), добавляет 6-ю кнопку «Настройки»
+ * и реализует выбор разрешения экрана (от 640x480 до 4K), аспекта (4:3, 16:9, 21:9)
+ * и режима отображения (Оконный, Оконный без рамок, Полноэкранный) с сохранением
+ * в parkan_video.ini и немедленным применением через NGI32.DLL / ddraw_emu.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "video_config.h"
+
+extern LPARAM cursor_fix_phys_to_game(HWND hwnd, LPARAM lParam);
+extern void   ddraw_emu_refresh_present(void);
+extern BOOL   ddraw_emu_capture_primary_rect(int x, int y, int w, int h, BYTE *out_buf, size_t cap);
+extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const BYTE *in_buf);
+
+/* --- Строки меню в кодировке Windows-1251 (родной шрифт Паркана) --- */
+#define S_CANCEL         "\xCE\xF2\xEC\xE5\xED\xE8\xF2\xFC" /* Отменить */
+#define S_SAVE_GAME      "\xD1\xEE\xF5\xF0\xE0\xED\xE8\xF2\xFC \xC8\xE3\xF0\xF3" /* Сохранить Игру */
+#define S_NEW_GAME       "\xCD\xE0\xF7\xE0\xF2\xFC \xCD\xEE\xE2\xF3\xFE \xC8\xE3\xF0\xF3" /* Начать Новую Игру */
+#define S_LOAD_GAME      "\xC7\xE0\xE3\xF0\xF3\xE7\xE8\xF2\xFC \xC8\xE3\xF0\xF3" /* Загрузить Игру */
+#define S_CREDITS        "\xCE\xE1 \xC0\xE2\xF2\xEE\xF0\xE0\xF5" /* Об Авторах */
+#define S_SETTINGS       "\xCD\xE0\xF1\xF2\xF0\xEE\xE9\xEA\xE8" /* Настройки */
+#define S_QUIT_GAME      "\xC7\xE0\xEA\xEE\xED\xF7\xE8\xF2\xFC \xC8\xE3\xF0\xF3" /* Закончить Игру */
+#define S_RETRY          "\xCF\xEE\xE2\xF2\xEE\xF0\xE8\xF2\xFC \xD1\xED\xE0\xF7\xE0\xEB\xE0" /* Повторить Сначала */
+
+#define S_RESOLUTION     "\xD0\xE0\xE7\xF0\xE5\xF8\xE5\xED\xE8\xE5" /* Разрешение */
+#define S_ASPECT         "\xC0\xF1\xEF\xE5\xEA\xF2 \xFD\xEA\xF0\xE0\xED\xE0" /* Аспект экрана */
+#define S_MODE           "\xD0\xE5\xE6\xE8\xEC" /* Режим */
+#define S_MODE_WINDOWED  "\xCE\xEA\xEE\xED\xED\xFB\xE9" /* Оконный */
+#define S_MODE_BORDERLESS "\xCE\xEA\xEE\xED\xED\xFB\xE9 \xE1\xE5\xE7 \xF0\xE0\xEC\xEE\xEA" /* Оконный без рамок */
+#define S_MODE_FULLSCREEN "\xCF\xEE\xEB\xED\xEE\xFD\xEA\xF0\xE0\xED\xED\xFB\xE9" /* Полноэкранный */
+#define S_APPLY          "\xCF\xF0\xE8\xEC\xE5\xED\xE8\xF2\xFC" /* Применить */
+#define S_DEFAULTS       "\xCF\xEE \xF3\xEC\xEE\xEB\xF7\xE0\xED\xE8\xFE" /* По умолчанию */
+#define S_BACK           "\xCD\xE0\xE7\xE0\xE4" /* Назад */
+
+/* --- Адреса глобальных переменных и внутренних функций PARKAN.EXE --- */
+#define G_SPRITES        ((void **)0x0044F460u)
+#define G_FONT_HI        (*(void **)0x0049E440u)
+#define G_FONT_NORM      (*(void **)0x004AA408u)
+#define G_MAIN_HDC       (*(HDC *)0x00469B58u)
+#define G_MAIN_HWND      (*(HWND *)0x004A6A94u)
+#define G_HCURSOR        (*(HCURSOR *)0x004A6B0Cu)
+
+#define G_DEAD_FLAG      (*(volatile BYTE *)0x004A6A90u)
+#define G_QUIT_FLAG      (*(volatile BYTE *)0x004AA4B4u)
+#define G_IN_WALK3D      (*(volatile DWORD *)0x004AA484u)
+#define G_MANUAL_FLIGHT  (*(volatile DWORD *)0x004AA520u)
+#define G_WALK3D_FLAG2   (*(volatile DWORD *)0x004A7A04u)
+#define G_FLAG_AA44C     (*(volatile DWORD *)0x004AA44Cu)
+#define G_MENU_HOVER     (*(volatile DWORD *)0x004AA504u)
+#define G_CD_ENABLED     (*(volatile DWORD *)0x0044A77Cu)
+#define G_ACTIVE_SND     (*(volatile DWORD *)0x004AA460u)
+#define G_SND_HANDLES    ((DWORD *)0x004AA170u)
+#define G_IDLE_SND       (*(volatile DWORD *)0x004AA190u)
+#define G_ENG_SND_A      (*(volatile DWORD *)0x004AA4D0u)
+#define G_ENG_SND_B      (*(volatile DWORD *)0x0049E014u)
+#define G_ENG_SPEED_FLAG (*(volatile DWORD *)0x0049D9A4u)
+#define G_GAME_SPEED     (*(volatile DWORD *)0x004A5D48u)
+#define G_PAUSE_DATA_PTR (*(volatile DWORD *)0x004AA194u)
+#define G_USE_49E420     (*(volatile BYTE *)0x0049E420u)
+#define G_PAUSE_SAVE_S   (*(volatile DWORD *)0x00498180u)
+#define G_PAUSE_VAL_DB90 (*(volatile DWORD *)0x0049DB90u)
+#define G_PAUSE_VAL_A550 (*(volatile DWORD *)0x004AA550u)
+#define G_SAVING_AA540   (*(volatile DWORD *)0x004AA540u)
+#define G_FLAG_AA4C4     (*(volatile DWORD *)0x004AA4C4u)
+#define G_FLAG_AA4B0     (*(volatile DWORD *)0x004AA4B0u)
+#define G_FLAG_AA4F4     (*(volatile DWORD *)0x004AA4F4u)
+#define G_FLAG_AA4DC     (*(volatile DWORD *)0x004AA4DCu)
+#define G_FLAG_A6558     (*(volatile DWORD *)0x004A6558u)
+#define G_HUD_VRT1       (*(void **)0x004AA4A8u)
+#define G_HUD_SPR1       (*(void **)0x0049E13Cu)
+#define G_HUD_VRT2       (*(void **)0x004AA4ACu)
+#define G_HUD_SPR2       (*(void **)0x0049E140u)
+#define G_CLR_VRT        (*(void **)0x004AA494u)
+#define G_CLR_X0         (*(int *)0x0049DBB8u)
+#define G_CLR_Y0         (*(int *)0x0049DBC4u)
+#define G_CLR_X1         (*(int *)0x00469BC0u)
+#define G_CLR_Y1         (*(int *)0x00469BC4u)
+#define G_FLAG_AA564     (*(volatile DWORD *)0x004AA564u)
+#define G_MOUSE_X        (*(volatile DWORD *)0x0049E028u)
+#define G_MOUSE_Y        (*(volatile DWORD *)0x0049E02Cu)
+#define G_MOUSE_X2       (*(volatile DWORD *)0x004AA524u)
+#define G_MOUSE_Y2       (*(volatile DWORD *)0x004AA528u)
+#define G_SYS_CUR        (*(volatile DWORD *)0x0049D998u)
+#define G_CD_TRACKS      ((BYTE *)0x00471D1Cu)
+#define G_CD_REMAP       ((DWORD *)0x0044A7F8u)
+#define G_CD_MSG         (*(volatile DWORD *)0x0044AE58u)
+
+typedef void  (__cdecl *FnStopSound)(DWORD h);
+typedef void  (__cdecl *FnFreeWorld)(DWORD p);
+typedef void  (__cdecl *FnCleanupState)(void);
+typedef void  (__cdecl *FnLoadSector)(const char *name);
+typedef void  (__cdecl *FnSetSpeed)(DWORD s);
+typedef void  (__cdecl *FnSaveMenu)(void);
+typedef int   (__cdecl *FnLoadMenu)(void);
+typedef void  (__cdecl *FnPostLoad)(void);
+typedef void  (__cdecl *FnPlayCdTrack)(int cmd, DWORD p1, DWORD p2, int p3);
+typedef void  (__cdecl *FnAfterLoad)(void);
+typedef void  (__cdecl *FnShowCredits)(void);
+typedef void  (__cdecl *FnRedraw3D)(int flag);
+typedef int   (__cdecl *FnPollMusic)(void);
+typedef void  (__cdecl *FnHandleMci)(HWND hwnd, DWORD msg);
+typedef void  (__cdecl *FnFlushInput)(void);
+
+#define fn_stop_sound    ((FnStopSound)0x00437890u)
+#define fn_free_world    ((FnFreeWorld)0x004378A0u)
+#define fn_cleanup_state ((FnCleanupState)0x00424E00u)
+#define fn_load_sector   ((FnLoadSector)0x004067B0u)
+#define fn_set_speed     ((FnSetSpeed)0x00432D10u)
+#define fn_save_menu     ((FnSaveMenu)0x00406440u)
+#define fn_load_menu     ((FnLoadMenu)0x00406A70u)
+#define fn_post_load     ((FnPostLoad)0x00424660u)
+#define fn_play_cd_track ((FnPlayCdTrack)0x00434B60u)
+#define fn_after_load    ((FnAfterLoad)0x004068B0u)
+#define fn_show_credits  ((FnShowCredits)0x00434FD0u)
+#define fn_redraw_3d     ((FnRedraw3D)0x004342B0u)
+#define fn_poll_music    ((FnPollMusic)0x0041F070u)
+#define fn_handle_mci    ((FnHandleMci)0x0041EF10u)
+#define fn_flush_input   ((FnFlushInput)0x00405880u)
+
+/* --- Функции NGI32.DLL --- */
+typedef struct {
+    void * (__stdcall *rsOpenLib)(const char *path, int flags);
+    void * (__stdcall *rsLoad)(void *lib, int idx);
+    void   (__stdcall *rsCloseLib)(void *lib);
+    void * (__stdcall *vrtBind)(HDC hdc, int x, int y, int w, int h, int flags);
+    void   (__stdcall *vrtRectangle)(void *vrt, int color, int x0, int y0, int x1, int y1);
+    void   (__stdcall *vrtSetOrigin)(void *vrt, int ox, int oy);
+    void   (__stdcall *vrtPutNgb)(void *vrt, void *ngb);
+    void   (__stdcall *vrtTextOut)(void *vrt, void *font, const char *str, int len, int x, int y);
+    void   (__stdcall *vrtFlush)(void *vrt);
+    void   (__stdcall *vrtUnbind)(void *vrt);
+    void   (__stdcall *ngiFree)(void *ptr);
+    void   (__stdcall *ngiShiftNgbOrigin)(void *ngb, int dx, int dy);
+} NgiApi;
+
+static BOOL load_ngi_api(NgiApi *api)
+{
+    HMODULE ngi = GetModuleHandleA("NGI32.DLL");
+    if (!ngi)
+        ngi = GetModuleHandleA("ngi32.dll");
+    if (!ngi)
+        return FALSE;
+
+    api->rsOpenLib         = (void *(__stdcall *)(const char *, int))GetProcAddress(ngi, (LPCSTR)80);
+    api->rsLoad            = (void *(__stdcall *)(void *, int))GetProcAddress(ngi, (LPCSTR)82);
+    api->rsCloseLib        = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)81);
+    api->vrtBind           = (void *(__stdcall *)(HDC, int, int, int, int, int))GetProcAddress(ngi, (LPCSTR)1);
+    api->vrtRectangle      = (void  (__stdcall *)(void *, int, int, int, int, int))GetProcAddress(ngi, (LPCSTR)18);
+    api->vrtSetOrigin      = (void  (__stdcall *)(void *, int, int))GetProcAddress(ngi, (LPCSTR)7);
+    api->vrtPutNgb         = (void  (__stdcall *)(void *, void *))GetProcAddress(ngi, (LPCSTR)16);
+    api->vrtTextOut        = (void  (__stdcall *)(void *, void *, const char *, int, int, int))GetProcAddress(ngi, (LPCSTR)21);
+    api->vrtFlush          = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)14);
+    api->vrtUnbind         = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)2);
+    api->ngiFree           = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)45);
+    api->ngiShiftNgbOrigin = (void  (__stdcall *)(void *, int, int))GetProcAddress(ngi, (LPCSTR)34);
+
+    return api->rsOpenLib && api->rsLoad && api->rsCloseLib &&
+           api->vrtBind && api->vrtRectangle && api->vrtSetOrigin &&
+           api->vrtPutNgb && api->vrtTextOut && api->vrtFlush &&
+           api->vrtUnbind && api->ngiFree && api->ngiShiftNgbOrigin;
+}
+
+static int hit_test_rects(int x, int y, const RECT *rects)
+{
+    for (int i = 0; rects[i].left >= 0; ++i) {
+        if (x >= rects[i].left && x <= rects[i].right &&
+            y >= rects[i].top  && y <= rects[i].bottom)
+            return i;
+    }
+    return -1;
+}
+
+static void poll_non_input_messages(void)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0x00FFu, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        DispatchMessageA(&msg);
+    }
+    PeekMessageA(&msg, NULL, 0, 0, PM_NOREMOVE);
+}
+
+static void poll_cd_music(HWND hwnd)
+{
+    if (fn_poll_music() == -1 && G_CD_ENABLED != 0)
+        fn_handle_mci(hwnd, G_CD_MSG);
+}
+
+static void format_resolution_row(const VideoConfig *cfg, char *out, size_t cap)
+{
+    int idx = video_config_find_res_index(cfg->width, cfg->height);
+    const VideoResolution *r = video_config_get_res(idx);
+    if (r->width == cfg->width && r->height == cfg->height && r->tag_cp1251) {
+        _snprintf_s(out, cap, _TRUNCATE, S_RESOLUTION ": %lux%lu (%s)",
+                    (unsigned long)cfg->width, (unsigned long)cfg->height, r->tag_cp1251);
+    } else {
+        _snprintf_s(out, cap, _TRUNCATE, S_RESOLUTION ": %lux%lu",
+                    (unsigned long)cfg->width, (unsigned long)cfg->height);
+    }
+}
+
+static void format_aspect_row(const VideoConfig *cfg, char *out, size_t cap)
+{
+    const char *as = "4:3";
+    if (cfg->aspect == VIDEO_ASPECT_16_9) as = "16:9";
+    else if (cfg->aspect == VIDEO_ASPECT_21_9) as = "21:9";
+    _snprintf_s(out, cap, _TRUNCATE, S_ASPECT ": %s", as);
+}
+
+static void format_mode_row(const VideoConfig *cfg, char *out, size_t cap)
+{
+    const char *ms = S_MODE_WINDOWED;
+    if (cfg->mode == VIDEO_MODE_BORDERLESS) ms = S_MODE_BORDERLESS;
+    else if (cfg->mode == VIDEO_MODE_FULLSCREEN) ms = S_MODE_FULLSCREEN;
+    _snprintf_s(out, cap, _TRUNCATE, S_MODE ": %s", ms);
+}
+
+static void step_settings_row(VideoConfig *staged, int row_1based, int dir)
+{
+    if (row_1based == 1) {
+        int cnt = video_config_get_res_count();
+        int idx = video_config_find_res_index(staged->width, staged->height);
+        idx = (idx + dir + cnt) % cnt;
+        const VideoResolution *r = video_config_get_res(idx);
+        staged->width = r->width;
+        staged->height = r->height;
+    } else if (row_1based == 2) {
+        staged->aspect = (staged->aspect + dir + VIDEO_ASPECT_COUNT) % VIDEO_ASPECT_COUNT;
+    } else if (row_1based == 3) {
+        staged->mode = (staged->mode + dir + VIDEO_MODE_COUNT) % VIDEO_MODE_COUNT;
+    }
+}
+
+static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr)
+{
+    /* Захватываем фон первичной поверхности под широкое сабменю (68, 68, 504, 224) */
+    const int cap_x = 68, cap_y = 68, cap_w = 504, cap_h = 224;
+    size_t bg_cap = (size_t)cap_w * (size_t)cap_h * 4u;
+    BYTE *saved_bg = (BYTE *)HeapAlloc(GetProcessHeap(), 0, bg_cap);
+    BOOL has_bg = saved_bg ? ddraw_emu_capture_primary_rect(cap_x, cap_y, cap_w, cap_h, saved_bg, bg_cap) : FALSE;
+
+    void *svrt = ngi->vrtBind(G_MAIN_HDC, cap_x, cap_y, cap_w, cap_h, 0);
+    if (!svrt) {
+        if (saved_bg) HeapFree(GetProcessHeap(), 0, saved_bg);
+        return;
+    }
+    ngi->vrtRectangle(svrt, 0, cap_x, cap_y, cap_x + cap_w, cap_y + cap_h);
+    ngi->vrtPutNgb(svrt, spr[28]);
+
+    VideoConfig staged;
+    video_config_get(&staged);
+
+    /* Слоты 0..5 = строки 1..6; слот 6 = верхняя правая кнопка "Отменить" */
+    static const RECT s_rects[] = {
+        {  71, 113, 568, 127 }, /* 1: Разрешение */
+        {  71, 130, 568, 144 }, /* 2: Аспект */
+        {  71, 147, 568, 161 }, /* 3: Режим */
+        {  71, 164, 568, 178 }, /* 4: Применить */
+        {  71, 181, 568, 195 }, /* 5: По умолчанию */
+        {  71, 198, 568, 212 }, /* 6: Назад */
+        { 465,  79, 560,  93 }, /* 7 -> Отменить (mapped hover=11) */
+        { -1, -1, -1, -1 }
+    };
+    static const int s_row_y[6] = { 116, 133, 150, 167, 184, 201 };
+
+    int anim = 0;
+    int mx = (int)G_MOUSE_X, my = (int)G_MOUSE_Y;
+    BOOL running = TRUE;
+
+    while (running) {
+        poll_non_input_messages();
+
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+        }
+
+        int hit = hit_test_rects(mx, my, s_rects);
+        int hover = (hit == 6) ? 11 : ((hit >= 0) ? (hit + 1) : 0);
+        G_MENU_HOVER = (DWORD)hover;
+
+        /* Рисуем фон сабменю, плашку, заголовок и 6 строк */
+        ngi->vrtPutNgb(svrt, spr[28]);
+        if (hover == 11) {
+            ngi->vrtTextOut(svrt, G_FONT_HI, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
+        } else {
+            ngi->vrtPutNgb(svrt, spr[29 + anim]);
+            ngi->vrtTextOut(svrt, G_FONT_NORM, S_CANCEL, (int)strlen(S_CANCEL), 492, 82);
+            int title_len = (int)strlen(S_SETTINGS);
+            ngi->vrtTextOut(svrt, G_FONT_HI, S_SETTINGS, title_len, 210 - title_len * 3, 82);
+        }
+
+        char rows[6][96];
+        format_resolution_row(&staged, rows[0], sizeof(rows[0]));
+        format_aspect_row(&staged, rows[1], sizeof(rows[1]));
+        format_mode_row(&staged, rows[2], sizeof(rows[2]));
+        lstrcpynA(rows[3], S_APPLY, sizeof(rows[3]));
+        lstrcpynA(rows[4], S_DEFAULTS, sizeof(rows[4]));
+        lstrcpynA(rows[5], S_BACK, sizeof(rows[5]));
+
+        for (int r = 1; r <= 6; ++r) {
+            int len = (int)strlen(rows[r - 1]);
+            if (hover == r) {
+                ngi->vrtPutNgb(svrt, spr[62 + (r - 1) * 3 + anim]);
+                ngi->vrtTextOut(svrt, G_FONT_HI, rows[r - 1], len, 110, s_row_y[r - 1]);
+            } else {
+                ngi->vrtPutNgb(svrt, spr[32 + (r - 1) * 3 + anim]);
+                ngi->vrtTextOut(svrt, G_FONT_NORM, rows[r - 1], len, 110, s_row_y[r - 1]);
+            }
+        }
+
+        ngi->vrtFlush(svrt);
+        anim = (anim + 1) % 3;
+        Sleep(80);
+
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int ch = hit_test_rects(mx, my, s_rects);
+            int crow = (ch == 6) ? 11 : ((ch >= 0) ? (ch + 1) : 0);
+            if (crow == 11 || crow == 6) {
+                running = FALSE;
+            } else if (crow >= 1 && crow <= 3) {
+                step_settings_row(&staged, crow, +1);
+            } else if (crow == 4) {
+                video_config_set(&staged);
+                video_config_apply(hwnd);
+                ddraw_emu_refresh_present();
+                ngi->vrtFlush(svrt);
+            } else if (crow == 5) {
+                staged.width = 640;
+                staged.height = 480;
+                staged.aspect = VIDEO_ASPECT_4_3;
+                staged.mode = VIDEO_MODE_WINDOWED;
+                video_config_set(&staged);
+                video_config_apply(hwnd);
+                ddraw_emu_refresh_present();
+                ngi->vrtFlush(svrt);
+            }
+        } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int ch = hit_test_rects(mx, my, s_rects);
+            int crow = (ch >= 0 && ch < 6) ? (ch + 1) : 0;
+            if (crow >= 1 && crow <= 3)
+                step_settings_row(&staged, crow, -1);
+            else
+                running = FALSE;
+        } else {
+            MSG kmsg;
+            while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
+                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    running = FALSE;
+                } else if (kmsg.message == WM_KEYDOWN && (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
+                    int dir = (kmsg.wParam == VK_RIGHT) ? +1 : -1;
+                    if (hover >= 1 && hover <= 3)
+                        step_settings_row(&staged, hover, dir);
+                }
+            }
+        }
+
+        poll_cd_music(hwnd);
+    }
+
+    ngi->vrtUnbind(svrt);
+    if (has_bg)
+        ddraw_emu_restore_primary_rect(cap_x, cap_y, cap_w, cap_h, saved_bg);
+    if (saved_bg)
+        HeapFree(GetProcessHeap(), 0, saved_bg);
+}
+
+static BOOL g_menu_active = FALSE;
+
+BOOL settings_menu_is_active(void)
+{
+    return g_menu_active;
+}
+
+static void __cdecl parkan_escape_menu(void)
+{
+    NgiApi ngi;
+    if (!load_ngi_api(&ngi))
+        return;
+
+    g_menu_active = TRUE;
+
+    HWND hwnd = G_MAIN_HWND;
+
+    if (G_CD_ENABLED != 0 && G_ACTIVE_SND != 0) {
+        fn_stop_sound(G_SND_HANDLES[G_ACTIVE_SND]);
+        G_ACTIVE_SND = 0;
+    }
+    if (G_ENG_SND_A == G_ENG_SND_B || G_ENG_SND_A == (DWORD)(-(LONG)G_ENG_SND_B)) {
+        G_ENG_SND_A = (G_ENG_SPEED_FLAG == 0) ? G_GAME_SPEED : (DWORD)(-(LONG)G_GAME_SPEED);
+        fn_stop_sound(G_IDLE_SND);
+    }
+    SetCursor(G_HCURSOR);
+    if (G_WALK3D_FLAG2 != 0 && G_MANUAL_FLIGHT != 0) {
+        ShowCursor(TRUE);
+        if (G_FLAG_AA44C != 0) {
+            G_ENG_SND_A = (G_ENG_SPEED_FLAG != 0) ? (DWORD)(-(LONG)G_GAME_SPEED) : G_GAME_SPEED;
+            G_FLAG_AA44C = 0;
+            fn_stop_sound(G_IDLE_SND);
+        }
+    }
+
+    G_SAVING_AA540 = 0;
+    G_FLAG_AA4C4 = 0;
+    G_FLAG_AA4B0 = 0;
+    G_FLAG_AA4F4 = 0;
+    G_FLAG_AA4DC = 0;
+    G_FLAG_A6558 = 0;
+
+    if (G_IN_WALK3D == 0 && G_MANUAL_FLIGHT != 0) {
+        ngi.vrtPutNgb(G_HUD_VRT1, G_HUD_SPR1);
+        ngi.vrtPutNgb(G_HUD_VRT2, G_HUD_SPR2);
+        G_MANUAL_FLIGHT = 0;
+        ClipCursor(NULL);
+    }
+
+    int no_saves = 0;
+    WIN32_FIND_DATAA wfd;
+    HANDLE hfind = FindFirstFileA("*.SAV", &wfd);
+    if (hfind == INVALID_HANDLE_VALUE)
+        no_saves = 1;
+    else
+        FindClose(hfind);
+
+    void *lib = ngi.rsOpenLib("mmenu.lib", 0);
+    if (!lib) {
+        g_menu_active = FALSE;
+        return;
+    }
+    for (int i = 0; i < 92; ++i)
+        G_SPRITES[i] = ngi.rsLoad(lib, i);
+    ngi.rsCloseLib(lib);
+
+    void *vrt = ngi.vrtBind(G_MAIN_HDC, 200, 92, 240, 204, 0);
+    if (!vrt) {
+        for (int i = 0; i < 92; ++i) {
+            if (G_SPRITES[i]) ngi.ngiFree(G_SPRITES[i]);
+        }
+        g_menu_active = FALSE;
+        return;
+    }
+
+    ngi.vrtRectangle(vrt, 0, 200, 92, 440, 296);
+    ngi.vrtSetOrigin(vrt, 0, 16);
+    ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+
+    char btn_texts[6][64];
+    lstrcpynA(btn_texts[0], S_CANCEL, sizeof(btn_texts[0]));
+    lstrcpynA(btn_texts[1], G_DEAD_FLAG ? S_RETRY : S_SAVE_GAME, sizeof(btn_texts[1]));
+    lstrcpynA(btn_texts[2], no_saves ? S_NEW_GAME : S_LOAD_GAME, sizeof(btn_texts[2]));
+    lstrcpynA(btn_texts[3], S_CREDITS, sizeof(btn_texts[3]));
+    lstrcpynA(btn_texts[4], S_SETTINGS, sizeof(btn_texts[4]));
+    lstrcpynA(btn_texts[5], S_QUIT_GAME, sizeof(btn_texts[5]));
+
+    static const RECT m_rects[] = {
+        { 334, 106, 427, 120 }, /* 1: Отменить */
+        { 202, 140, 437, 154 }, /* 2: Сохранить Игру / Повторить Сначала */
+        { 202, 174, 437, 188 }, /* 3: Загрузить Игру / Начать Новую Игру */
+        { 202, 208, 437, 222 }, /* 4: Об Авторах */
+        { 202, 234, 437, 248 }, /* 5: Настройки */
+        { 202, 259, 437, 273 }, /* 6: Закончить Игру */
+        { -1, -1, -1, -1 }
+    };
+    static const int m_cx[6] = { 382, 313, 313, 313, 313, 313 };
+    static const int m_ty[6] = {  93, 127, 161, 195, 221, 246 };
+
+    int anim = 0;
+    int mx = (int)G_MOUSE_X, my = (int)G_MOUSE_Y;
+    BOOL running = TRUE;
+
+    while (running) {
+        poll_non_input_messages();
+
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+        }
+
+        int hover = hit_test_rects(mx, my, m_rects) + 1; /* 0 = нет, 1..6 = кнопка */
+        G_MENU_HOVER = (DWORD)hover;
+
+        /* Рисуем фон панели, затем плашки всех 6 кнопок, затем тексты поверх */
+        ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+        for (int b = 1; b <= 6; ++b) {
+            BOOL is_hov = (hover == b);
+            void *s = NULL;
+            int dy_shift = 0;
+
+            if (b == 1) {
+                s = is_hov ? NULL : G_SPRITES[1 + anim];
+            } else if (b == 2) {
+                s = G_SPRITES[(is_hov ? 16 : 4) + anim];
+            } else if (b == 3) {
+                s = G_SPRITES[(is_hov ? 19 : 7) + anim];
+            } else if (b == 4) {
+                s = G_SPRITES[(is_hov ? 22 : 10) + anim];
+            } else if (b == 5) {
+                s = G_SPRITES[(is_hov ? 22 : 10) + anim];
+                dy_shift = 26;
+            } else {
+                s = G_SPRITES[(is_hov ? 25 : 13) + anim];
+            }
+
+            if (s) {
+                if (dy_shift)
+                    ngi.ngiShiftNgbOrigin(s, 0, dy_shift);
+                ngi.vrtPutNgb(vrt, s);
+                if (dy_shift)
+                    ngi.ngiShiftNgbOrigin(s, 0, -dy_shift);
+            }
+        }
+
+        for (int b = 1; b <= 6; ++b) {
+            void *font = (hover == b) ? G_FONT_HI : G_FONT_NORM;
+            int len = (int)strlen(btn_texts[b - 1]);
+            ngi.vrtTextOut(vrt, font, btn_texts[b - 1], len, m_cx[b - 1] - len * 3, m_ty[b - 1]);
+        }
+
+        ngi.vrtFlush(vrt);
+        anim = (anim + 1) % 3;
+        Sleep(80);
+
+        if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
+            mx = (int)(short)LOWORD(glp);
+            my = (int)(short)HIWORD(glp);
+            int btn = hit_test_rects(mx, my, m_rects) + 1;
+            G_MENU_HOVER = (DWORD)btn;
+
+            switch (btn) {
+            case 1: /* Отменить */
+                if (G_DEAD_FLAG) {
+                    fn_free_world(G_PAUSE_DATA_PTR);
+                    fn_cleanup_state();
+                    fn_load_sector("starsec0.dbn");
+                }
+                running = FALSE;
+                break;
+
+            case 2: /* Сохранить Игру / Повторить Сначала */
+                if (G_DEAD_FLAG) {
+                    fn_free_world(G_PAUSE_DATA_PTR);
+                    fn_cleanup_state();
+                    fn_load_sector("starsec0.dbn");
+                } else {
+                    if (G_USE_49E420) {
+                        fn_set_speed(G_GAME_SPEED);
+                        G_PAUSE_SAVE_S = G_GAME_SPEED;
+                    }
+                    if (G_PAUSE_VAL_DB90 == 0x64u) {
+                        G_PAUSE_VAL_A550 = 0;
+                        G_PAUSE_VAL_DB90 = 5;
+                    }
+                    fn_save_menu();
+                }
+                running = FALSE;
+                break;
+
+            case 3: /* Загрузить Игру / Начать Новую Игру */
+                if (no_saves) {
+                    fn_free_world(G_PAUSE_DATA_PTR);
+                    fn_cleanup_state();
+                    fn_load_sector("starsec0.dbn");
+                } else {
+                    if (G_USE_49E420)
+                        fn_set_speed(G_GAME_SPEED);
+                    fn_free_world(G_PAUSE_DATA_PTR);
+                    fn_cleanup_state();
+                    if (fn_load_menu() == 0 && G_DEAD_FLAG) {
+                        fn_load_sector("starsec0.dbn");
+                    } else {
+                        fn_post_load();
+                        DWORD trk_idx = (DWORD)G_CD_TRACKS[G_SYS_CUR * 64];
+                        DWORD cd_trk = G_CD_REMAP[trk_idx];
+                        fn_play_cd_track(9, *(DWORD *)0x00469B50u, cd_trk + 7, 1);
+                        fn_after_load();
+                    }
+                }
+                running = FALSE;
+                break;
+
+            case 4: /* Об Авторах */
+                fn_show_credits();
+                if (G_DEAD_FLAG) {
+                    ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+                } else {
+                    fn_redraw_3d(0);
+                    running = FALSE;
+                }
+                break;
+
+            case 5: /* Настройки */
+                run_settings_submenu(&ngi, hwnd, G_SPRITES);
+                hwnd = G_MAIN_HWND;
+                ngi.vrtRectangle(vrt, 0, 200, 92, 440, 296);
+                ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+                break;
+
+            case 6: /* Закончить Игру */
+                G_QUIT_FLAG = 1;
+                if (G_MANUAL_FLIGHT != 0)
+                    ClipCursor(NULL);
+                running = FALSE;
+                break;
+
+            default:
+                break;
+            }
+        } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
+            if (G_DEAD_FLAG) {
+                fn_free_world(G_PAUSE_DATA_PTR);
+                fn_cleanup_state();
+                fn_load_sector("starsec0.dbn");
+            }
+            running = FALSE;
+        } else {
+            MSG kmsg;
+            while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
+                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    if (G_DEAD_FLAG) {
+                        fn_free_world(G_PAUSE_DATA_PTR);
+                        fn_cleanup_state();
+                        fn_load_sector("starsec0.dbn");
+                    }
+                    running = FALSE;
+                    break;
+                }
+            }
+        }
+
+        poll_cd_music(hwnd);
+    }
+
+    ngi.vrtUnbind(vrt);
+    for (int i = 0; i < 92; ++i) {
+        if (G_SPRITES[i])
+            ngi.ngiFree(G_SPRITES[i]);
+    }
+
+    ngi.vrtRectangle(G_CLR_VRT, 0, G_CLR_X0, G_CLR_Y0, G_CLR_X1, G_CLR_Y1);
+    G_FLAG_AA564 = 1;
+    fn_flush_input();
+    G_MOUSE_X = 0;
+    G_MOUSE_X2 = 0;
+    G_MOUSE_Y = 0;
+    G_MOUSE_Y2 = 0;
+    g_menu_active = FALSE;
+}
+
+static BOOL g_menu_hooked = FALSE;
+
+void settings_menu_install_hook(void)
+{
+    if (g_menu_hooked)
+        return;
+
+    BYTE *target = (BYTE *)0x004058D0u;
+    static const BYTE expected[8] = { 0x55, 0x8B, 0xEC, 0xB8, 0x70, 0x15, 0x00, 0x00 };
+
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+        return;
+    if (memcmp(target, expected, sizeof(expected)) != 0)
+        return;
+
+    DWORD old_prot = 0;
+    if (VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        int32_t rel = (int32_t)((uintptr_t)parkan_escape_menu - ((uintptr_t)target + 5u));
+        target[0] = 0xE9;
+        memcpy(target + 1, &rel, sizeof(rel));
+        VirtualProtect(target, 8, old_prot, &old_prot);
+        FlushInstructionCache(GetCurrentProcess(), target, 8);
+        g_menu_hooked = TRUE;
+    }
+}

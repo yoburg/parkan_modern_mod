@@ -99,21 +99,48 @@ static void blit_frame_to_hwnd(const NavVideo *self)
     if (!hdc)
         return;
 
-    RECT client_rc;
-    int dst_x = self->x;
-    int dst_y = self->y;
-    int dst_w = self->width;
-    int dst_h = self->height;
-
-    if (GetClientRect(self->hwnd, &client_rc) && client_rc.right > 0 && client_rc.bottom > 0) {
-        if (client_rc.right != 640 || client_rc.bottom != 480) {
-            dst_x = MulDiv(self->x, client_rc.right, 640);
-            dst_y = MulDiv(self->y, client_rc.bottom, 480);
-            dst_w = MulDiv(self->width, client_rc.right, 640);
-            dst_h = MulDiv(self->height, client_rc.bottom, 480);
-            SetStretchBltMode(hdc, COLORONCOLOR);
+    typedef BOOL (WINAPI *FnGetViewport)(HWND, RECT *);
+    static FnGetViewport s_get_vp = NULL;
+    static int s_checked_vp = 0;
+    if (!s_checked_vp) {
+        HMODULE dd = GetModuleHandleA("ddraw.dll");
+        if (dd) {
+            s_get_vp = (FnGetViewport)GetProcAddress(dd, "ParkanGetViewportRect");
+            s_checked_vp = 1;
         }
     }
+
+    RECT client_rc = { 0, 0, 640, 480 };
+    GetClientRect(self->hwnd, &client_rc);
+
+    RECT vp = client_rc;
+    if (s_get_vp)
+        s_get_vp(self->hwnd, &vp);
+
+    int vp_x = vp.left;
+    int vp_y = vp.top;
+    int vp_w = vp.right - vp.left;
+    int vp_h = vp.bottom - vp.top;
+    if (vp_w <= 0) { vp_x = 0; vp_w = 640; }
+    if (vp_h <= 0) { vp_y = 0; vp_h = 480; }
+
+    if (self->x == 0 && self->y == 0 && self->width == 640 && self->height == 480) {
+        if (vp_x > 0)
+            PatBlt(hdc, 0, 0, vp_x, client_rc.bottom, BLACKNESS);
+        if (vp.right < client_rc.right)
+            PatBlt(hdc, vp.right, 0, client_rc.right - vp.right, client_rc.bottom, BLACKNESS);
+        if (vp_y > 0)
+            PatBlt(hdc, vp_x, 0, vp_w, vp_y, BLACKNESS);
+        if (vp.bottom < client_rc.bottom)
+            PatBlt(hdc, vp_x, vp.bottom, vp_w, client_rc.bottom - vp.bottom, BLACKNESS);
+    }
+
+    int dst_x = vp_x + MulDiv(self->x, vp_w, 640);
+    int dst_y = vp_y + MulDiv(self->y, vp_h, 480);
+    int dst_w = MulDiv(self->width, vp_w, 640);
+    int dst_h = MulDiv(self->height, vp_h, 480);
+    if (dst_w != self->width || dst_h != self->height)
+        SetStretchBltMode(hdc, COLORONCOLOR);
 
     BITMAPINFO bmi;
     ZeroMemory(&bmi, sizeof(bmi));

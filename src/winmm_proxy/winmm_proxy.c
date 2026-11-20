@@ -279,6 +279,18 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
+        {
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            if (u32) {
+                typedef BOOL (WINAPI *FnSetDpiCtx)(HANDLE);
+                typedef BOOL (WINAPI *FnSetDpiAware)(void);
+                FnSetDpiCtx pCtx = (FnSetDpiCtx)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+                if (!pCtx || !pCtx((HANDLE)(INT_PTR)-4)) { /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+                    FnSetDpiAware pOld = (FnSetDpiAware)GetProcAddress(u32, "SetProcessDPIAware");
+                    if (pOld) pOld();
+                }
+            }
+        }
         heap_unify_init();
         InitializeCriticalSection(&g_cs);
         g_stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
