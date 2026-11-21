@@ -5,3 +5,5 @@ EXPORTS
     ParkanGetViewportRect
     ParkanDifficultyGetConfig
     ParkanDifficultySetConfig
+    ParkanDifficultyGetResourceDrop
+    ParkanDifficultySetResourceDrop
