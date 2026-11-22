@@ -203,12 +203,21 @@ static LRESULT CALLBACK subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
 
+    if (msg == WM_SETCURSOR && settings_menu_is_active() && LOWORD(lParam) == HTCLIENT) {
+        HCURSOR hc = *(HCURSOR *)0x004A6B0Cu;
+        if (hc)
+            SetCursor(hc);
+        return TRUE;
+    }
+
     if (msg == WM_ACTIVATEAPP) {
         if (!wParam && g_clipped && real_ClipCursor) {
             g_clipped = FALSE;
             real_ClipCursor(NULL);
         }
         video_config_on_activate(hwnd, wParam != 0);
+        if (settings_menu_is_active())
+            return 0;
     } else if (msg == WM_DESTROY) {
         video_config_shutdown();
     } else if (msg >= 0x0200u && msg <= 0x0209u && !g_dispatch_scaled) {
@@ -324,6 +333,15 @@ void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height)
             g_ngi_hooked = TRUE;
         }
     }
+}
+
+void cursor_fix_patch_walk3d_iat(void)
+{
+    if (!g_hooked)
+        return;
+    HMODULE wmod = GetModuleHandleA("walk3d.dll");
+    if (wmod)
+        patch_module_iat(wmod, FALSE);
 }
 
 void cursor_fix_on_present(void)

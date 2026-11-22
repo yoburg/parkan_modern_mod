@@ -69,6 +69,16 @@ struct FakeClipper {
 
 static FakeDDState *g_active_dd = NULL;
 
+static BOOL   g_walk3d_overlay_active = FALSE;
+static RECT   g_walk3d_overlay_rc = { 0, 0, 0, 0 };
+static BOOL   g_walk3d_dim_save_btn = FALSE;
+static DWORD *g_walk3d_bg_bgra = NULL;
+static BYTE  *g_walk3d_bg_raw = NULL;
+static DWORD  g_walk3d_bg_w = 0;
+static DWORD  g_walk3d_bg_h = 0;
+static DWORD  g_walk3d_bg_pitch = 0;
+static DWORD  g_walk3d_bg_bpp = 0;
+
 struct FakeSurface {
     const IDirectDrawSurface3Vtbl *lpVtbl; /* префикс совместим с IDirectDrawSurface/2/3 */
     LONG          ref;
@@ -168,6 +178,29 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
     } else {
         for (DWORD y = 0; y < h; ++y)
             memcpy(dst + y * w, src + y * pitch, w * 4);
+    }
+
+    if (s->is_primary && g_walk3d_overlay_active && g_walk3d_bg_bgra &&
+        w == g_walk3d_bg_w && h == g_walk3d_bg_h) {
+        RECT rc = g_walk3d_overlay_rc;
+        for (DWORD y = 0; y < h; ++y) {
+            DWORD *out = dst + y * w;
+            const DWORD *bg = g_walk3d_bg_bgra + y * w;
+            BOOL y_in = ((int)y >= rc.top && (int)y < rc.bottom);
+            BOOL y_dim = (g_walk3d_dim_save_btn && y >= 138 && y <= 155);
+            if (!y_in) {
+                memcpy(out, bg, (size_t)w * sizeof(DWORD));
+            } else {
+                for (DWORD x = 0; x < w; ++x) {
+                    if ((int)x < rc.left || (int)x >= rc.right) {
+                        out[x] = bg[x];
+                    } else if (y_dim && x >= 205 && x <= 434) {
+                        DWORD c = out[x];
+                        out[x] = ((c & 0x00FEFEFEu) >> 1) | 0xFF000000u;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -299,6 +332,121 @@ void ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const BYTE *in_b
     }
     LeaveCriticalSection(&st->cs);
     present_surface(p);
+}
+
+static void walk3d_free_bg_buffers_locked(void)
+{
+    g_walk3d_overlay_active = FALSE;
+    g_walk3d_dim_save_btn = FALSE;
+    SetRectEmpty(&g_walk3d_overlay_rc);
+    if (g_walk3d_bg_bgra) {
+        HeapFree(GetProcessHeap(), 0, g_walk3d_bg_bgra);
+        g_walk3d_bg_bgra = NULL;
+    }
+    if (g_walk3d_bg_raw) {
+        HeapFree(GetProcessHeap(), 0, g_walk3d_bg_raw);
+        g_walk3d_bg_raw = NULL;
+    }
+    g_walk3d_bg_w = 0;
+    g_walk3d_bg_h = 0;
+    g_walk3d_bg_pitch = 0;
+    g_walk3d_bg_bpp = 0;
+}
+
+BOOL ddraw_emu_begin_walk3d_menu_overlay(void)
+{
+    if (!g_active_dd || !g_active_dd->primary || !g_active_dd->primary->pixels)
+        return FALSE;
+
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    EnterCriticalSection(&st->cs);
+
+    walk3d_free_bg_buffers_locked();
+
+    DWORD w = p->desc.dwWidth;
+    DWORD h = p->desc.dwHeight;
+    DWORD pitch = p->pitch;
+    DWORD bpp = p->desc.ddpfPixelFormat.dwRGBBitCount;
+    if (w == 0 || h == 0 || pitch == 0 || bpp == 0) {
+        LeaveCriticalSection(&st->cs);
+        return FALSE;
+    }
+
+    size_t bgra_sz = (size_t)w * (size_t)h * sizeof(DWORD);
+    size_t raw_sz  = (size_t)pitch * (size_t)h;
+    DWORD *bgra = (DWORD *)HeapAlloc(GetProcessHeap(), 0, bgra_sz);
+    BYTE  *raw  = (BYTE *)HeapAlloc(GetProcessHeap(), 0, raw_sz);
+    if (!bgra || !raw) {
+        if (bgra) HeapFree(GetProcessHeap(), 0, bgra);
+        if (raw)  HeapFree(GetProcessHeap(), 0, raw);
+        LeaveCriticalSection(&st->cs);
+        return FALSE;
+    }
+
+    /* g_walk3d_overlay_active пока FALSE — конвертируем с текущей палитрой WALK3D */
+    convert_surface_to_bgra(p, bgra);
+    memcpy(raw, p->pixels, raw_sz);
+
+    g_walk3d_bg_bgra  = bgra;
+    g_walk3d_bg_raw   = raw;
+    g_walk3d_bg_w     = w;
+    g_walk3d_bg_h     = h;
+    g_walk3d_bg_pitch = pitch;
+    g_walk3d_bg_bpp   = bpp;
+    SetRect(&g_walk3d_overlay_rc, 0, 0, (int)w, (int)h);
+    g_walk3d_dim_save_btn = FALSE;
+    g_walk3d_overlay_active = TRUE;
+
+    LeaveCriticalSection(&st->cs);
+    return TRUE;
+}
+
+void ddraw_emu_set_walk3d_overlay_rect(int x0, int y0, int x1, int y1)
+{
+    if (!g_active_dd) {
+        SetRect(&g_walk3d_overlay_rc, x0, y0, x1, y1);
+        return;
+    }
+    FakeDDState *st = g_active_dd;
+    EnterCriticalSection(&st->cs);
+    SetRect(&g_walk3d_overlay_rc, x0, y0, x1, y1);
+    LeaveCriticalSection(&st->cs);
+}
+
+void ddraw_emu_set_walk3d_dim_save(BOOL dim)
+{
+    if (!g_active_dd) {
+        g_walk3d_dim_save_btn = dim;
+        return;
+    }
+    FakeDDState *st = g_active_dd;
+    EnterCriticalSection(&st->cs);
+    g_walk3d_dim_save_btn = dim;
+    LeaveCriticalSection(&st->cs);
+}
+
+void ddraw_emu_end_walk3d_menu_overlay(BOOL restore_raw_and_present)
+{
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = NULL;
+    if (st) {
+        EnterCriticalSection(&st->cs);
+        p = st->primary;
+        if (restore_raw_and_present && p && p->pixels && g_walk3d_bg_raw &&
+            p->desc.dwWidth == g_walk3d_bg_w &&
+            p->desc.dwHeight == g_walk3d_bg_h &&
+            p->pitch == g_walk3d_bg_pitch &&
+            p->desc.ddpfPixelFormat.dwRGBBitCount == g_walk3d_bg_bpp) {
+            memcpy(p->pixels, g_walk3d_bg_raw, (size_t)g_walk3d_bg_pitch * (size_t)g_walk3d_bg_h);
+        }
+        walk3d_free_bg_buffers_locked();
+        LeaveCriticalSection(&st->cs);
+        if (restore_raw_and_present && p)
+            present_surface(p);
+    } else {
+        walk3d_free_bg_buffers_locked();
+    }
 }
 
 /* ==================== FakePalette ==================== */
@@ -964,8 +1112,12 @@ static const IDirectDrawSurface3Vtbl g_surf_vtbl = {
 static void dd_release_state(FakeDDState *st)
 {
     if (InterlockedDecrement(&st->ref) == 0) {
-        if (g_active_dd == st)
+        if (g_active_dd == st) {
+            EnterCriticalSection(&st->cs);
+            walk3d_free_bg_buffers_locked();
+            LeaveCriticalSection(&st->cs);
             g_active_dd = NULL;
+        }
         DeleteCriticalSection(&st->cs);
         HeapFree(GetProcessHeap(), 0, st->conv_buf);
         HeapFree(GetProcessHeap(), 0, st);

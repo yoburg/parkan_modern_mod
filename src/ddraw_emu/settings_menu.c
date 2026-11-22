@@ -9,6 +9,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,9 +18,14 @@
 #include "difficulty.h"
 
 extern LPARAM cursor_fix_phys_to_game(HWND hwnd, LPARAM lParam);
+extern void   cursor_fix_patch_walk3d_iat(void);
 extern void   ddraw_emu_refresh_present(void);
 extern BOOL   ddraw_emu_capture_primary_rect(int x, int y, int w, int h, BYTE *out_buf, size_t cap);
 extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const BYTE *in_buf);
+extern BOOL   ddraw_emu_begin_walk3d_menu_overlay(void);
+extern void   ddraw_emu_set_walk3d_overlay_rect(int x0, int y0, int x1, int y1);
+extern void   ddraw_emu_set_walk3d_dim_save(BOOL dim);
+extern void   ddraw_emu_end_walk3d_menu_overlay(BOOL restore_raw_and_present);
 
 /* --- Строки меню в кодировке Windows-1251 (родной шрифт Паркана) --- */
 #define S_CANCEL         "\xCE\xF2\xEC\xE5\xED\xE8\xF2\xFC" /* Отменить */
@@ -106,38 +112,58 @@ extern void   ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const B
 #define G_CD_TRACKS      ((BYTE *)0x00471D1Cu)
 #define G_CD_REMAP       ((DWORD *)0x0044A7F8u)
 #define G_CD_MSG         (*(volatile DWORD *)0x0044AE58u)
+#define G_RES_LIB_49E434 (*(void **)0x0049E434u)
+#define G_MODE_44A7E8    (*(volatile DWORD *)0x0044A7E8u)
+#define G_FLAG_44A810    (*(volatile DWORD *)0x0044A810u)
+#define G_FLAG_44A7F0    (*(volatile DWORD *)0x0044A7F0u)
+#define G_SPACE_AMB_SND  (*(volatile DWORD *)0x004AA1E8u)
+#define G_FLAG_AA448     (*(volatile DWORD *)0x004AA448u)
+#define G_FLAG_AA470     (*(volatile DWORD *)0x004AA470u)
+#define G_UNIV_TIME      (*(volatile DWORD *)0x00498164u)
 
 typedef void  (__cdecl *FnStopSound)(DWORD h);
+typedef void  (__cdecl *FnPlaySoundLoop)(DWORD h, DWORD loop);
 typedef void  (__cdecl *FnFreeWorld)(DWORD p);
 typedef void  (__cdecl *FnCleanupState)(void);
 typedef void  (__cdecl *FnLoadSector)(const char *name);
 typedef void  (__cdecl *FnSetSpeed)(DWORD s);
 typedef void  (__cdecl *FnSaveMenu)(void);
 typedef int   (__cdecl *FnLoadMenu)(void);
+typedef int   (__cdecl *FnPickSaveSlot)(int mode);
+typedef int   (__cdecl *FnParkanChdir)(const char *path);
+typedef void  (__cdecl *FnCopyInvFiles)(const char *dst);
+typedef void  (__cdecl *FnDelInvFiles)(void);
 typedef void  (__cdecl *FnPostLoad)(void);
 typedef void  (__cdecl *FnPlayCdTrack)(int cmd, DWORD p1, DWORD p2, int p3);
 typedef void  (__cdecl *FnAfterLoad)(void);
 typedef void  (__cdecl *FnShowCredits)(void);
 typedef void  (__cdecl *FnRedraw3D)(int flag);
+typedef void  (__cdecl *FnClear3dVrt)(DWORD val);
 typedef int   (__cdecl *FnPollMusic)(void);
 typedef void  (__cdecl *FnHandleMci)(HWND hwnd, DWORD msg);
 typedef void  (__cdecl *FnFlushInput)(void);
 
-#define fn_stop_sound    ((FnStopSound)0x00437890u)
-#define fn_free_world    ((FnFreeWorld)0x004378A0u)
-#define fn_cleanup_state ((FnCleanupState)0x00424E00u)
-#define fn_load_sector   ((FnLoadSector)0x004067B0u)
-#define fn_set_speed     ((FnSetSpeed)0x00432D10u)
-#define fn_save_menu     ((FnSaveMenu)0x00406440u)
-#define fn_load_menu     ((FnLoadMenu)0x00406A70u)
-#define fn_post_load     ((FnPostLoad)0x00424660u)
-#define fn_play_cd_track ((FnPlayCdTrack)0x00434B60u)
-#define fn_after_load    ((FnAfterLoad)0x004068B0u)
-#define fn_show_credits  ((FnShowCredits)0x00434FD0u)
-#define fn_redraw_3d     ((FnRedraw3D)0x004342B0u)
-#define fn_poll_music    ((FnPollMusic)0x0041F070u)
-#define fn_handle_mci    ((FnHandleMci)0x0041EF10u)
-#define fn_flush_input   ((FnFlushInput)0x00405880u)
+#define fn_stop_sound     ((FnStopSound)0x00437890u)
+#define fn_play_sound_loop ((FnPlaySoundLoop)0x00437830u)
+#define fn_free_world     ((FnFreeWorld)0x004378A0u)
+#define fn_cleanup_state  ((FnCleanupState)0x00424E00u)
+#define fn_load_sector    ((FnLoadSector)0x004067B0u)
+#define fn_set_speed      ((FnSetSpeed)0x00432D10u)
+#define fn_save_menu      ((FnSaveMenu)0x00406440u)
+#define fn_load_menu      ((FnLoadMenu)0x00406A70u)
+#define fn_pick_save_slot ((FnPickSaveSlot)0x00406E20u)
+#define fn_parkan_chdir   ((FnParkanChdir)0x00438580u)
+#define fn_copy_inv_files ((FnCopyInvFiles)0x00406D60u)
+#define fn_del_inv_files  ((FnDelInvFiles)0x00406B50u)
+#define fn_post_load      ((FnPostLoad)0x00424660u)
+#define fn_play_cd_track  ((FnPlayCdTrack)0x00434B60u)
+#define fn_after_load     ((FnAfterLoad)0x004068B0u)
+#define fn_show_credits   ((FnShowCredits)0x00434FD0u)
+#define fn_redraw_3d      ((FnRedraw3D)0x004342B0u)
+#define fn_clear_3d_vrt   ((FnClear3dVrt)0x00434700u)
+#define fn_poll_music     ((FnPollMusic)0x0041F070u)
+#define fn_handle_mci     ((FnHandleMci)0x0041EF10u)
+#define fn_flush_input    ((FnFlushInput)0x00405880u)
 
 /* --- Функции NGI32.DLL --- */
 typedef struct {
@@ -153,6 +179,7 @@ typedef struct {
     void   (__stdcall *vrtUnbind)(void *vrt);
     void   (__stdcall *ngiFree)(void *ptr);
     void   (__stdcall *ngiShiftNgbOrigin)(void *ngb, int dx, int dy);
+    void   (__stdcall *ngiSetPalette)(int start, int count_or_flags, const void *pal);
     const PALETTEENTRY *(__stdcall *ngiGetPalette)(void);
 } NgiApi;
 
@@ -176,6 +203,7 @@ static BOOL load_ngi_api(NgiApi *api)
     api->vrtUnbind         = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)2);
     api->ngiFree           = (void  (__stdcall *)(void *))GetProcAddress(ngi, (LPCSTR)45);
     api->ngiShiftNgbOrigin = (void  (__stdcall *)(void *, int, int))GetProcAddress(ngi, (LPCSTR)34);
+    api->ngiSetPalette     = (void  (__stdcall *)(int, int, const void *))GetProcAddress(ngi, (LPCSTR)39);
     api->ngiGetPalette     = (const PALETTEENTRY *(__stdcall *)(void))GetProcAddress(ngi, (LPCSTR)55);
 
     return api->rsOpenLib && api->rsLoad && api->rsCloseLib &&
@@ -184,6 +212,20 @@ static BOOL load_ngi_api(NgiApi *api)
            api->vrtUnbind && api->ngiFree && api->ngiShiftNgbOrigin &&
            api->ngiGetPalette;
 }
+
+typedef enum {
+    WALK3D_ACT_NONE = 0,
+    WALK3D_ACT_LOAD_SLOT = 1,
+    WALK3D_ACT_NEW_GAME = 2,
+    WALK3D_ACT_QUIT = 3
+} Walk3dPendingAction;
+
+static BOOL                g_menu_active = FALSE;
+static BOOL                g_menu_in_walk3d = FALSE;
+static BOOL                g_in_walker_game = FALSE;
+static Walk3dPendingAction g_walk3d_pending_action = WALK3D_ACT_NONE;
+static int                 g_walk3d_pending_slot = -1;
+static DWORD               g_walk3d_paused_ms = 0;
 
 static int hit_test_rects(int x, int y, const RECT *rects)
 {
@@ -210,6 +252,8 @@ static void poll_non_input_messages(void)
 
 static void poll_cd_music(HWND hwnd)
 {
+    if (g_menu_in_walk3d)
+        return;
     if (fn_poll_music() == -1 && G_CD_ENABLED != 0)
         fn_handle_mci(hwnd, G_CD_MSG);
 }
@@ -908,59 +952,93 @@ static void run_settings_submenu(const NgiApi *ngi, HWND hwnd, void **spr, int *
     *pmy = my;
 
     ngi->vrtUnbind(svrt);
+    if (g_menu_in_walk3d) {
+        ddraw_emu_set_walk3d_overlay_rect(200, 92, 440, 296);
+        ddraw_emu_set_walk3d_dim_save(TRUE);
+    }
     if (has_bg)
         ddraw_emu_restore_primary_rect(cap_x, cap_y, cap_w, cap_h, saved_bg);
     if (saved_bg)
         HeapFree(GetProcessHeap(), 0, saved_bg);
 }
 
-static BOOL g_menu_active = FALSE;
-
 BOOL settings_menu_is_active(void)
 {
     return g_menu_active;
 }
 
-static void __cdecl parkan_escape_menu(void)
+static void drain_input_messages(void)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
+    while (PeekMessageA(&msg, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) {}
+}
+
+static DWORD query_walk3d_ms(void)
+{
+    typedef DWORD (WINAPI *FnTimeGetTime)(void);
+    static FnTimeGetTime s_tgt = NULL;
+    static BOOL s_checked = FALSE;
+    if (!s_checked) {
+        s_checked = TRUE;
+        HMODULE wm = GetModuleHandleA("winmm.dll");
+        if (!wm)
+            wm = GetModuleHandleA("WINMM.DLL");
+        if (wm)
+            s_tgt = (FnTimeGetTime)GetProcAddress(wm, "timeGetTime");
+    }
+    return s_tgt ? s_tgt() : GetTickCount();
+}
+
+static void run_escape_menu_common(BOOL in_walk3d)
 {
     NgiApi ngi;
     if (!load_ngi_api(&ngi))
         return;
 
     g_menu_active = TRUE;
+    g_menu_in_walk3d = in_walk3d;
 
     HWND hwnd = G_MAIN_HWND;
 
-    if (G_CD_ENABLED != 0 && G_ACTIVE_SND != 0) {
-        fn_stop_sound(G_SND_HANDLES[G_ACTIVE_SND]);
-        G_ACTIVE_SND = 0;
-    }
-    if (G_ENG_SND_A == G_ENG_SND_B || G_ENG_SND_A == (DWORD)(-(LONG)G_ENG_SND_B)) {
-        G_ENG_SND_A = (G_ENG_SPEED_FLAG == 0) ? G_GAME_SPEED : (DWORD)(-(LONG)G_GAME_SPEED);
-        fn_stop_sound(G_IDLE_SND);
-    }
-    SetCursor(G_HCURSOR);
-    if (G_WALK3D_FLAG2 != 0 && G_MANUAL_FLIGHT != 0) {
-        ShowCursor(TRUE);
-        if (G_FLAG_AA44C != 0) {
-            G_ENG_SND_A = (G_ENG_SPEED_FLAG != 0) ? (DWORD)(-(LONG)G_GAME_SPEED) : G_GAME_SPEED;
-            G_FLAG_AA44C = 0;
+    if (!in_walk3d) {
+        if (G_CD_ENABLED != 0 && G_ACTIVE_SND != 0) {
+            fn_stop_sound(G_SND_HANDLES[G_ACTIVE_SND]);
+            G_ACTIVE_SND = 0;
+        }
+        if (G_ENG_SND_A == G_ENG_SND_B || G_ENG_SND_A == (DWORD)(-(LONG)G_ENG_SND_B)) {
+            G_ENG_SND_A = (G_ENG_SPEED_FLAG == 0) ? G_GAME_SPEED : (DWORD)(-(LONG)G_GAME_SPEED);
             fn_stop_sound(G_IDLE_SND);
         }
-    }
+        SetCursor(G_HCURSOR);
+        if (G_WALK3D_FLAG2 != 0 && G_MANUAL_FLIGHT != 0) {
+            ShowCursor(TRUE);
+            if (G_FLAG_AA44C != 0) {
+                G_ENG_SND_A = (G_ENG_SPEED_FLAG != 0) ? (DWORD)(-(LONG)G_GAME_SPEED) : G_GAME_SPEED;
+                G_FLAG_AA44C = 0;
+                fn_stop_sound(G_IDLE_SND);
+            }
+        }
 
-    G_SAVING_AA540 = 0;
-    G_FLAG_AA4C4 = 0;
-    G_FLAG_AA4B0 = 0;
-    G_FLAG_AA4F4 = 0;
-    G_FLAG_AA4DC = 0;
-    G_FLAG_A6558 = 0;
+        G_SAVING_AA540 = 0;
+        G_FLAG_AA4C4 = 0;
+        G_FLAG_AA4B0 = 0;
+        G_FLAG_AA4F4 = 0;
+        G_FLAG_AA4DC = 0;
+        G_FLAG_A6558 = 0;
 
-    if (G_IN_WALK3D == 0 && G_MANUAL_FLIGHT != 0) {
-        ngi.vrtPutNgb(G_HUD_VRT1, G_HUD_SPR1);
-        ngi.vrtPutNgb(G_HUD_VRT2, G_HUD_SPR2);
-        G_MANUAL_FLIGHT = 0;
-        ClipCursor(NULL);
+        if (G_IN_WALK3D == 0 && G_MANUAL_FLIGHT != 0) {
+            ngi.vrtPutNgb(G_HUD_VRT1, G_HUD_SPR1);
+            ngi.vrtPutNgb(G_HUD_VRT2, G_HUD_SPR2);
+            G_MANUAL_FLIGHT = 0;
+            ClipCursor(NULL);
+        }
+    } else {
+        ddraw_emu_set_walk3d_overlay_rect(200, 92, 440, 296);
+        ddraw_emu_set_walk3d_dim_save(TRUE);
+        /* Сбрасываем возможный уже стоящий в очереди WM_KEYUP открытия меню */
+        MSG dummy;
+        while (PeekMessageA(&dummy, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
     }
 
     int no_saves = 0;
@@ -973,6 +1051,7 @@ static void __cdecl parkan_escape_menu(void)
 
     void *lib = ngi.rsOpenLib("mmenu.lib", 0);
     if (!lib) {
+        g_menu_in_walk3d = FALSE;
         g_menu_active = FALSE;
         return;
     }
@@ -985,6 +1064,7 @@ static void __cdecl parkan_escape_menu(void)
         for (int i = 0; i < 92; ++i) {
             if (G_SPRITES[i]) ngi.ngiFree(G_SPRITES[i]);
         }
+        g_menu_in_walk3d = FALSE;
         g_menu_active = FALSE;
         return;
     }
@@ -995,7 +1075,7 @@ static void __cdecl parkan_escape_menu(void)
 
     char btn_texts[6][64];
     lstrcpynA(btn_texts[0], S_CANCEL, sizeof(btn_texts[0]));
-    lstrcpynA(btn_texts[1], G_DEAD_FLAG ? S_RETRY : S_SAVE_GAME, sizeof(btn_texts[1]));
+    lstrcpynA(btn_texts[1], (!in_walk3d && G_DEAD_FLAG) ? S_RETRY : S_SAVE_GAME, sizeof(btn_texts[1]));
     lstrcpynA(btn_texts[2], no_saves ? S_NEW_GAME : S_LOAD_GAME, sizeof(btn_texts[2]));
     lstrcpynA(btn_texts[3], S_CREDITS, sizeof(btn_texts[3]));
     lstrcpynA(btn_texts[4], S_SETTINGS, sizeof(btn_texts[4]));
@@ -1014,7 +1094,9 @@ static void __cdecl parkan_escape_menu(void)
     static const int m_ty[6] = {  93, 127, 161, 195, 221, 246 };
 
     int anim = 0;
-    int mx = (int)G_MOUSE_X, my = (int)G_MOUSE_Y;
+    int mx = in_walk3d ? 320 : (int)G_MOUSE_X;
+    int my = in_walk3d ? 240 : (int)G_MOUSE_Y;
+    BOOL esc_can_close = in_walk3d ? FALSE : TRUE;
     BOOL running = TRUE;
 
     while (running) {
@@ -1028,6 +1110,8 @@ static void __cdecl parkan_escape_menu(void)
         }
 
         int hover = hit_test_rects(mx, my, m_rects) + 1; /* 0 = нет, 1..6 = кнопка */
+        if (in_walk3d && hover == 2)
+            hover = 0;
         G_MENU_HOVER = (DWORD)hover;
 
         /* Рисуем фон панели, затем плашки всех 6 кнопок, затем тексты поверх */
@@ -1040,7 +1124,7 @@ static void __cdecl parkan_escape_menu(void)
             if (b == 1) {
                 s = is_hov ? NULL : G_SPRITES[1 + anim];
             } else if (b == 2) {
-                s = G_SPRITES[(is_hov ? 16 : 4) + anim];
+                s = in_walk3d ? NULL : G_SPRITES[(is_hov ? 16 : 4) + anim];
             } else if (b == 3) {
                 s = G_SPRITES[(is_hov ? 19 : 7) + anim];
             } else if (b == 4) {
@@ -1080,7 +1164,7 @@ static void __cdecl parkan_escape_menu(void)
 
             switch (btn) {
             case 1: /* Отменить */
-                if (G_DEAD_FLAG) {
+                if (!in_walk3d && G_DEAD_FLAG) {
                     fn_free_world(G_PAUSE_DATA_PTR);
                     fn_cleanup_state();
                     fn_load_sector("starsec0.dbn");
@@ -1089,6 +1173,8 @@ static void __cdecl parkan_escape_menu(void)
                 break;
 
             case 2: /* Сохранить Игру / Повторить Сначала */
+                if (in_walk3d)
+                    break;
                 if (G_DEAD_FLAG) {
                     fn_free_world(G_PAUSE_DATA_PTR);
                     fn_cleanup_state();
@@ -1108,49 +1194,102 @@ static void __cdecl parkan_escape_menu(void)
                 break;
 
             case 3: /* Загрузить Игру / Начать Новую Игру */
-                if (no_saves) {
-                    fn_free_world(G_PAUSE_DATA_PTR);
-                    fn_cleanup_state();
-                    fn_load_sector("starsec0.dbn");
+                if (in_walk3d) {
+                    if (no_saves) {
+                        g_walk3d_pending_action = WALK3D_ACT_NEW_GAME;
+                        running = FALSE;
+                    } else {
+                        const int cap_x = 68, cap_y = 68, cap_w = 504, cap_h = 224;
+                        size_t bg_cap = (size_t)cap_w * (size_t)cap_h * 4u;
+                        BYTE *saved_bg = (BYTE *)HeapAlloc(GetProcessHeap(), 0, bg_cap);
+                        BOOL has_bg = saved_bg ? ddraw_emu_capture_primary_rect(cap_x, cap_y, cap_w, cap_h, saved_bg, bg_cap) : FALSE;
+
+                        ddraw_emu_set_walk3d_dim_save(FALSE);
+                        ddraw_emu_set_walk3d_overlay_rect(68, 68, 572, 292);
+                        int slot = fn_pick_save_slot(1);
+                        hwnd = G_MAIN_HWND;
+
+                        if (slot >= 0) {
+                            g_walk3d_pending_action = WALK3D_ACT_LOAD_SLOT;
+                            g_walk3d_pending_slot = slot;
+                            running = FALSE;
+                        } else {
+                            ddraw_emu_set_walk3d_overlay_rect(200, 92, 440, 296);
+                            ddraw_emu_set_walk3d_dim_save(TRUE);
+                            if (has_bg)
+                                ddraw_emu_restore_primary_rect(cap_x, cap_y, cap_w, cap_h, saved_bg);
+                            ngi.vrtRectangle(vrt, 0, 200, 92, 440, 296);
+                            ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+                            esc_can_close = TRUE;
+                        }
+                        if (saved_bg)
+                            HeapFree(GetProcessHeap(), 0, saved_bg);
+                    }
                 } else {
-                    if (G_USE_49E420)
-                        fn_set_speed(G_GAME_SPEED);
-                    fn_free_world(G_PAUSE_DATA_PTR);
-                    fn_cleanup_state();
-                    if (fn_load_menu() == 0 && G_DEAD_FLAG) {
+                    if (no_saves) {
+                        fn_free_world(G_PAUSE_DATA_PTR);
+                        fn_cleanup_state();
                         fn_load_sector("starsec0.dbn");
                     } else {
-                        fn_post_load();
-                        DWORD trk_idx = (DWORD)G_CD_TRACKS[G_SYS_CUR * 64];
-                        DWORD cd_trk = G_CD_REMAP[trk_idx];
-                        fn_play_cd_track(9, *(DWORD *)0x00469B50u, cd_trk + 7, 1);
-                        fn_after_load();
+                        if (G_USE_49E420)
+                            fn_set_speed(G_GAME_SPEED);
+                        fn_free_world(G_PAUSE_DATA_PTR);
+                        fn_cleanup_state();
+                        if (fn_load_menu() == 0 && G_DEAD_FLAG) {
+                            fn_load_sector("starsec0.dbn");
+                        } else {
+                            fn_post_load();
+                            DWORD trk_idx = (DWORD)G_CD_TRACKS[G_SYS_CUR * 64];
+                            DWORD cd_trk = G_CD_REMAP[trk_idx];
+                            fn_play_cd_track(9, *(DWORD *)0x00469B50u, cd_trk + 7, 1);
+                            fn_after_load();
+                        }
                     }
-                }
-                running = FALSE;
-                break;
-
-            case 4: /* Об Авторах */
-                fn_show_credits();
-                if (G_DEAD_FLAG) {
-                    ngi.vrtPutNgb(vrt, G_SPRITES[0]);
-                } else {
-                    fn_redraw_3d(0);
                     running = FALSE;
                 }
                 break;
 
+            case 4: /* Об Авторах */
+                if (in_walk3d) {
+                    ddraw_emu_set_walk3d_dim_save(FALSE);
+                    ddraw_emu_set_walk3d_overlay_rect(0, 0, 640, 480);
+                    fn_show_credits();
+                    running = FALSE;
+                } else {
+                    fn_show_credits();
+                    if (G_DEAD_FLAG) {
+                        ngi.vrtPutNgb(vrt, G_SPRITES[0]);
+                    } else {
+                        fn_redraw_3d(0);
+                        running = FALSE;
+                    }
+                }
+                break;
+
             case 5: /* Настройки */
+                if (in_walk3d) {
+                    ddraw_emu_set_walk3d_dim_save(FALSE);
+                    ddraw_emu_set_walk3d_overlay_rect(68, 68, 572, 292);
+                }
                 run_settings_submenu(&ngi, hwnd, G_SPRITES, &mx, &my);
                 hwnd = G_MAIN_HWND;
+                if (in_walk3d) {
+                    ddraw_emu_set_walk3d_overlay_rect(200, 92, 440, 296);
+                    ddraw_emu_set_walk3d_dim_save(TRUE);
+                    esc_can_close = TRUE;
+                }
                 ngi.vrtRectangle(vrt, 0, 200, 92, 440, 296);
                 ngi.vrtPutNgb(vrt, G_SPRITES[0]);
                 break;
 
             case 6: /* Закончить Игру */
-                G_QUIT_FLAG = 1;
-                if (G_MANUAL_FLIGHT != 0)
-                    ClipCursor(NULL);
+                if (in_walk3d) {
+                    g_walk3d_pending_action = WALK3D_ACT_QUIT;
+                } else {
+                    G_QUIT_FLAG = 1;
+                    if (G_MANUAL_FLIGHT != 0)
+                        ClipCursor(NULL);
+                }
                 running = FALSE;
                 break;
 
@@ -1158,7 +1297,7 @@ static void __cdecl parkan_escape_menu(void)
                 break;
             }
         } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
-            if (G_DEAD_FLAG) {
+            if (!in_walk3d && G_DEAD_FLAG) {
                 fn_free_world(G_PAUSE_DATA_PTR);
                 fn_cleanup_state();
                 fn_load_sector("starsec0.dbn");
@@ -1167,14 +1306,21 @@ static void __cdecl parkan_escape_menu(void)
         } else {
             MSG kmsg;
             while (PeekMessageA(&kmsg, NULL, WM_KEYDOWN, WM_DEADCHAR, PM_REMOVE)) {
-                if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
-                    if (G_DEAD_FLAG) {
-                        fn_free_world(G_PAUSE_DATA_PTR);
-                        fn_cleanup_state();
-                        fn_load_sector("starsec0.dbn");
+                if (kmsg.message == WM_KEYDOWN && kmsg.wParam == VK_ESCAPE &&
+                    (kmsg.lParam & 0x40000000) == 0) {
+                    esc_can_close = TRUE;
+                } else if (kmsg.message == WM_KEYUP && kmsg.wParam == VK_ESCAPE) {
+                    if (!in_walk3d || esc_can_close) {
+                        if (!in_walk3d && G_DEAD_FLAG) {
+                            fn_free_world(G_PAUSE_DATA_PTR);
+                            fn_cleanup_state();
+                            fn_load_sector("starsec0.dbn");
+                        }
+                        running = FALSE;
+                        break;
                     }
-                    running = FALSE;
-                    break;
+                    /* Поглощаем отпускание Esc, которым открыли меню в WALK3D */
+                    esc_can_close = TRUE;
                 }
             }
         }
@@ -1188,14 +1334,336 @@ static void __cdecl parkan_escape_menu(void)
             ngi.ngiFree(G_SPRITES[i]);
     }
 
-    ngi.vrtRectangle(G_CLR_VRT, 0, G_CLR_X0, G_CLR_Y0, G_CLR_X1, G_CLR_Y1);
-    G_FLAG_AA564 = 1;
+    if (!in_walk3d) {
+        ngi.vrtRectangle(G_CLR_VRT, 0, G_CLR_X0, G_CLR_Y0, G_CLR_X1, G_CLR_Y1);
+        G_FLAG_AA564 = 1;
+        fn_flush_input();
+        G_MOUSE_X = 0;
+        G_MOUSE_X2 = 0;
+        G_MOUSE_Y = 0;
+        G_MOUSE_Y2 = 0;
+    } else {
+        drain_input_messages();
+    }
+    g_menu_in_walk3d = FALSE;
+    g_menu_active = FALSE;
+}
+
+static void __cdecl parkan_escape_menu(void)
+{
+    run_escape_menu_common(FALSE);
+}
+
+static void apply_parkan_menu_palette(const NgiApi *ngi)
+{
+    if (!G_RES_LIB_49E434 || !ngi->ngiSetPalette)
+        return;
+    void *pal = ngi->rsLoad(G_RES_LIB_49E434, 0x37A);
+    if (pal) {
+        ngi->ngiSetPalette(0, (int)0xFFFFFF00u, pal);
+        ngi->ngiFree(pal);
+    }
+}
+
+static void normalize_show_cursor(BOOL visible)
+{
+    if (visible) {
+        int c = ShowCursor(TRUE);
+        while (c > 0)
+            c = ShowCursor(FALSE);
+        while (c < 0)
+            c = ShowCursor(TRUE);
+    } else {
+        int c = ShowCursor(FALSE);
+        while (c >= 0)
+            c = ShowCursor(FALSE);
+    }
+}
+
+static void __cdecl c_walk3d_escape_menu(void)
+{
+    if (g_menu_active)
+        return;
+
+    uintptr_t wbase = (uintptr_t)GetModuleHandleA("walk3d.dll");
+    if (!wbase)
+        return;
+
+    NgiApi ngi;
+    if (!load_ngi_api(&ngi))
+        return;
+
+    typedef BOOL (WINAPI *FnSetCursorPos)(int, int);
+    FnSetCursorPos walk3d_set_cur_pos = *(FnSetCursorPos *)(wbase + 0x16652Cu);
+
+    DWORD t_start = query_walk3d_ms();
+
+    DWORD old_pause = *(volatile DWORD *)(wbase + 0x163A78u);
+    *(volatile DWORD *)(wbase + 0x163A78u) = 1;
+    memset((void *)(wbase + 0x15F700u), 0, 0x104u);
+
+    HCURSOR old_cur = GetCursor();
+    ClipCursor(NULL);
+    SetCursor(G_HCURSOR);
+    normalize_show_cursor(TRUE);
+    if (walk3d_set_cur_pos)
+        walk3d_set_cur_pos(320, 240);
+
+    ddraw_emu_begin_walk3d_menu_overlay();
+    apply_parkan_menu_palette(&ngi);
+
+    g_walk3d_pending_action = WALK3D_ACT_NONE;
+    g_walk3d_pending_slot = -1;
+
+    run_escape_menu_common(TRUE);
+
+    DWORD t_end = query_walk3d_ms();
+    DWORD paused_ms = t_end - t_start;
+
+    void *wpal = *(void **)(wbase + 0x155CA4u);
+    if (wpal && ngi.ngiSetPalette)
+        ngi.ngiSetPalette(0, 0x100, wpal);
+
+    if (g_walk3d_pending_action == WALK3D_ACT_NONE) {
+        ddraw_emu_end_walk3d_menu_overlay(TRUE);
+
+        *(volatile BYTE *)(wbase + 0x163B6Cu) = 0;
+        memset((void *)(wbase + 0x15F700u), 0, 0x104u);
+
+        *(volatile DWORD *)(wbase + 0x159BB4u) += paused_ms;
+        *(volatile DWORD *)(wbase + 0x8C438u)  += paused_ms;
+        *(volatile DWORD *)(wbase + 0x163BD4u) += paused_ms;
+        g_walk3d_paused_ms += paused_ms;
+
+        *(volatile DWORD *)(wbase + 0x163A78u) = old_pause;
+        SetCursor(old_cur);
+        normalize_show_cursor(FALSE);
+
+        int cx = *(const int *)(wbase + 0xF4108u);
+        int cy = *(const int *)(wbase + 0xF4134u);
+        if (cx <= 0 || cx >= 640) cx = 320;
+        if (cy <= 0 || cy >= 480) cy = 240;
+        if (walk3d_set_cur_pos)
+            walk3d_set_cur_pos(cx, cy);
+    } else {
+        ddraw_emu_end_walk3d_menu_overlay(FALSE);
+
+        *(volatile BYTE  *)(wbase + 0x163B6Cu) = 1;
+        *(volatile DWORD *)(wbase + 0x1639ACu) = 0xFFFFFFFFu;
+        *(volatile DWORD *)(wbase + 0x163A5Cu) = 0;
+        *(volatile DWORD *)(wbase + 0x163A78u) = 0;
+        *(volatile DWORD *)(wbase + 0x163BC8u) = 0;
+        if (g_walk3d_pending_action == WALK3D_ACT_QUIT) {
+            *(volatile DWORD *)(wbase + 0x163A44u) = 1;
+            *(volatile DWORD *)(wbase + 0x163AB0u) = 0;
+        }
+    }
+}
+
+static uintptr_t g_walk3d_esc_epilogue = 0;
+static BOOL      g_walk3d_esc_hooked = FALSE;
+
+static __declspec(naked) void walk3d_escape_bridge(void)
+{
+    __asm {
+        pushad
+        pushfd
+        call c_walk3d_escape_menu
+        popfd
+        popad
+        jmp dword ptr [g_walk3d_esc_epilogue]
+    }
+}
+
+static void walk3d_install_escape_hook(void)
+{
+    if (g_walk3d_esc_hooked)
+        return;
+
+    uintptr_t wbase = (uintptr_t)GetModuleHandleA("walk3d.dll");
+    if (!wbase)
+        return;
+
+    BYTE *p = (BYTE *)(wbase + 0x18439u);
+    BYTE *epilogue = (BYTE *)(wbase + 0x18605u);
+    static const BYTE exp_epilogue[15] = {
+        0x33, 0xC0, 0x5F, 0x5E, 0x5D, 0x5B, 0x81, 0xC4, 0x8C, 0x00, 0x00, 0x00, 0xC2, 0x10, 0x00
+    };
+
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+        return;
+    if (p[0] != 0x68 || *(const DWORD *)(p + 1) != (DWORD)(wbase + 0x3B90Cu) ||
+        p[5] != 0x68 || *(const DWORD *)(p + 6) != (DWORD)(wbase + 0x3B904u) ||
+        p[10] != 0xE8)
+        return;
+    if (!VirtualQuery(epilogue, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+        return;
+    if (memcmp(epilogue, exp_epilogue, sizeof(exp_epilogue)) != 0)
+        return;
+
+    g_walk3d_esc_epilogue = (uintptr_t)epilogue;
+
+    DWORD old_prot = 0;
+    if (VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        int32_t rel = (int32_t)((uintptr_t)walk3d_escape_bridge - ((uintptr_t)p + 5u));
+        p[0] = 0xE9;
+        memcpy(p + 1, &rel, sizeof(rel));
+        VirtualProtect(p, 8, old_prot, &old_prot);
+        FlushInstructionCache(GetCurrentProcess(), p, 8);
+        g_walk3d_esc_hooked = TRUE;
+    }
+}
+
+typedef int (__stdcall *FnWalkerGame)(HWND hwnd, void *shared);
+static FnWalkerGame real_Walker_Game = NULL;
+
+static int __stdcall hook_Walker_Game(HWND hwnd, void *shared)
+{
+    cursor_fix_patch_walk3d_iat();
+    difficulty_init();
+    walk3d_install_escape_hook();
+
+    g_walk3d_pending_action = WALK3D_ACT_NONE;
+    g_walk3d_pending_slot = -1;
+    g_walk3d_paused_ms = 0;
+    g_in_walker_game = TRUE;
+
+    int ret = real_Walker_Game(hwnd, shared);
+
+    g_in_walker_game = FALSE;
+
+    if (g_walk3d_pending_action != WALK3D_ACT_NONE) {
+        /* Пропускаем запись инвентаря WALK3D обратно в мир в 0x00416320 */
+        *(uintptr_t *)_AddressOfReturnAddress() = 0x004165A4u;
+    }
+
+    return ret;
+}
+
+static void complete_walk3d_load_to_space(Walk3dPendingAction action, int slot)
+{
+    NgiApi ngi;
+    BOOL has_ngi = load_ngi_api(&ngi);
+
+    G_MODE_44A7E8 = 1;
+    G_DEAD_FLAG = 0;
+    G_QUIT_FLAG = 0;
+    G_FLAG_AA448 = 0;
+    G_FLAG_AA44C = 0;
+    G_FLAG_AA4B0 = 0;
+    G_FLAG_44A7F0 = 0;
+    G_FLAG_44A810 = 0xFFFFFFFFu;
+    G_FLAG_AA470 = 0;
+    fn_clear_3d_vrt(0);
+
+    ClipCursor(NULL);
+    SetCursor(G_HCURSOR);
+    normalize_show_cursor(TRUE);
+    if (has_ngi)
+        apply_parkan_menu_palette(&ngi);
+
+    if (action == WALK3D_ACT_LOAD_SLOT && slot >= 0) {
+        char sav_dir[64];
+        char sav_file[MAX_PATH];
+        _snprintf_s(sav_dir, sizeof(sav_dir), _TRUNCATE, "GAME%d.SAV", slot);
+        _snprintf_s(sav_file, sizeof(sav_file), _TRUNCATE, "GAME%d.SAV\\starsec.dbn", slot);
+
+        const size_t dbn_size = 0x33FACu;
+        BYTE *sav_buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, dbn_size);
+        BOOL loaded_ok = FALSE;
+
+        if (sav_buf) {
+            HANDLE hf = CreateFileA(sav_file, GENERIC_READ, FILE_SHARE_READ, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD got = 0;
+                if (ReadFile(hf, sav_buf, (DWORD)dbn_size, &got, NULL) && got == (DWORD)dbn_size)
+                    loaded_ok = TRUE;
+                CloseHandle(hf);
+            }
+        }
+
+        if (loaded_ok) {
+            if (G_USE_49E420)
+                fn_set_speed(G_GAME_SPEED);
+            fn_free_world(G_PAUSE_DATA_PTR);
+            fn_cleanup_state();
+            fn_del_inv_files();
+
+            memcpy((void *)0x00469C00u, sav_buf, dbn_size);
+            if (fn_parkan_chdir(sav_dir) == 0) {
+                fn_copy_inv_files("..");
+                fn_parkan_chdir("..");
+            }
+
+            fn_post_load();
+            DWORD trk_idx = (DWORD)G_CD_TRACKS[G_SYS_CUR * 64];
+            DWORD cd_trk = G_CD_REMAP[trk_idx];
+            fn_play_cd_track(9, *(DWORD *)0x00469B50u, cd_trk + 7, 1);
+            fn_after_load();
+        } else {
+            if (G_USE_49E420)
+                fn_set_speed(G_GAME_SPEED);
+            fn_free_world(G_PAUSE_DATA_PTR);
+            fn_cleanup_state();
+            fn_load_sector("starsec0.dbn");
+        }
+
+        if (sav_buf)
+            HeapFree(GetProcessHeap(), 0, sav_buf);
+    } else {
+        if (G_USE_49E420)
+            fn_set_speed(G_GAME_SPEED);
+        fn_free_world(G_PAUSE_DATA_PTR);
+        fn_cleanup_state();
+        fn_load_sector("starsec0.dbn");
+    }
+
+    G_DEAD_FLAG = 0;
+    fn_redraw_3d(1);
+    if (G_CD_ENABLED == 0 && G_SPACE_AMB_SND != 0)
+        fn_play_sound_loop(G_SPACE_AMB_SND, 1);
     fn_flush_input();
     G_MOUSE_X = 0;
     G_MOUSE_X2 = 0;
     G_MOUSE_Y = 0;
     G_MOUSE_Y2 = 0;
-    g_menu_active = FALSE;
+    ddraw_emu_refresh_present();
+}
+
+static void __cdecl hook_walk3d_dispatch(void)
+{
+    ((void (__cdecl *)(void))0x00416320u)();
+
+    if (g_walk3d_pending_action == WALK3D_ACT_NONE) {
+        DWORD *p_exit = (DWORD *)0x00469978u;
+        if (g_walk3d_paused_ms >= 1000u && *p_exit == 0) {
+            DWORD sub_sec = g_walk3d_paused_ms / 1000u;
+            DWORD cur_t = G_UNIV_TIME;
+            G_UNIV_TIME = (cur_t > sub_sec) ? (cur_t - sub_sec) : 0u;
+        }
+        g_walk3d_paused_ms = 0;
+        return;
+    }
+
+    if (g_walk3d_pending_action == WALK3D_ACT_QUIT) {
+        *(volatile DWORD *)0x00469978u = 2;
+        g_walk3d_pending_action = WALK3D_ACT_NONE;
+        g_walk3d_pending_slot = -1;
+        g_walk3d_paused_ms = 0;
+        return;
+    }
+
+    Walk3dPendingAction act = g_walk3d_pending_action;
+    int slot = g_walk3d_pending_slot;
+    g_walk3d_pending_action = WALK3D_ACT_NONE;
+    g_walk3d_pending_slot = -1;
+    g_walk3d_paused_ms = 0;
+
+    complete_walk3d_load_to_space(act, slot);
+
+    *(uintptr_t *)_AddressOfReturnAddress() = 0x00415E8Fu;
 }
 
 static BOOL g_menu_hooked = FALSE;
@@ -1222,5 +1690,36 @@ void settings_menu_install_hook(void)
         VirtualProtect(target, 8, old_prot, &old_prot);
         FlushInstructionCache(GetCurrentProcess(), target, 8);
         g_menu_hooked = TRUE;
+    }
+
+    /* Хук на walk3d.dll!Walker_Game в IAT PARKAN.EXE (0x004452A8) и вызов 0x00416320 в 0x00415C9B */
+    FnWalkerGame *p_iat = (FnWalkerGame *)0x004452A8u;
+    BYTE *p_call = (BYTE *)0x00415C9Bu;
+    BYTE *p_epi_disp = (BYTE *)0x004165A4u;
+    BYTE *p_epi_orch = (BYTE *)0x00415E8Fu;
+    static const BYTE exp_call[5] = { 0xE8, 0x80, 0x06, 0x00, 0x00 };
+    static const BYTE exp_epi[6]  = { 0x5F, 0x5E, 0x8B, 0xE5, 0x5D, 0xC3 };
+
+    if (VirtualQuery(p_iat, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        VirtualQuery(p_call, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        VirtualQuery(p_epi_disp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        VirtualQuery(p_epi_orch, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+        memcmp(p_call, exp_call, sizeof(exp_call)) == 0 &&
+        memcmp(p_epi_disp, exp_epi, sizeof(exp_epi)) == 0 &&
+        memcmp(p_epi_orch, exp_epi, sizeof(exp_epi)) == 0) {
+        if (*p_iat && *p_iat != hook_Walker_Game) {
+            real_Walker_Game = *p_iat;
+            if (VirtualProtect(p_iat, sizeof(*p_iat), PAGE_READWRITE, &old_prot)) {
+                *p_iat = hook_Walker_Game;
+                VirtualProtect(p_iat, sizeof(*p_iat), old_prot, &old_prot);
+            }
+            if (VirtualProtect(p_call, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                int32_t rel = (int32_t)((uintptr_t)hook_walk3d_dispatch - ((uintptr_t)p_call + 5u));
+                p_call[0] = 0xE8;
+                memcpy(p_call + 1, &rel, sizeof(rel));
+                VirtualProtect(p_call, 5, old_prot, &old_prot);
+                FlushInstructionCache(GetCurrentProcess(), p_call, 5);
+            }
+        }
     }
 }
