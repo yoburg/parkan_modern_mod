@@ -26,6 +26,7 @@ extern BOOL   ddraw_emu_begin_walk3d_menu_overlay(void);
 extern void   ddraw_emu_set_walk3d_overlay_rect(int x0, int y0, int x1, int y1);
 extern void   ddraw_emu_set_walk3d_dim_save(BOOL dim);
 extern void   ddraw_emu_end_walk3d_menu_overlay(BOOL restore_raw_and_present);
+void          settings_menu_patch_fonts(void);
 
 /* --- Строки меню в кодировке Windows-1251 (родной шрифт Паркана) --- */
 #define S_CANCEL         "\xCE\xF2\xEC\xE5\xED\xE8\xF2\xFC" /* Отменить */
@@ -996,6 +997,8 @@ static void run_escape_menu_common(BOOL in_walk3d)
     if (!load_ngi_api(&ngi))
         return;
 
+    settings_menu_patch_fonts();
+
     g_menu_active = TRUE;
     g_menu_in_walk3d = in_walk3d;
 
@@ -1720,6 +1723,178 @@ void settings_menu_install_hook(void)
                 VirtualProtect(p_call, 5, old_prot, &old_prot);
                 FlushInstructionCache(GetCurrentProcess(), p_call, 5);
             }
+        }
+    }
+}
+
+/* Удаляет ошибочный индекс цвета (0xF8) из заданного глифа (BI_RLE8, NGI) в памяти шрифта. */
+static void patch_ngi_font_strip_color(void *font_ptr, BYTE ch, BYTE bad_color)
+{
+    if (!font_ptr)
+        return;
+
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(font_ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+        return;
+
+    const BYTE *base = (const BYTE *)font_ptr;
+    DWORD w = *(const DWORD *)(base + 0x08u);
+    DWORD h = *(const DWORD *)(base + 0x0Cu);
+    DWORD magic = *(const DWORD *)(base + 0x14u);
+    if (magic != 0x52420000u || w == 0 || h == 0 || w > 32 || h > 32)
+        return;
+
+    DWORD off  = *(const DWORD *)(base + 0x20u + (size_t)ch * 8u);
+    DWORD off2 = *(const DWORD *)(base + 0x20u + ((size_t)ch + 1u) * 8u);
+    if (off < 0x820u || off2 <= off)
+        return;
+
+    size_t orig_len = (size_t)(off2 - off);
+    if (orig_len > 512u)
+        return;
+
+    uint16_t grid[32][32];
+    for (DWORD ry = 0; ry < h; ++ry) {
+        for (DWORD rx = 0; rx < w; ++rx)
+            grid[ry][rx] = 0xFFFFu;
+    }
+
+    const BYTE *src = base + off;
+    int x = 0;
+    int y = (int)h - 1;
+    size_t i = 0;
+    while (i + 2u <= orig_len) {
+        BYTE b0 = src[i];
+        BYTE b1 = src[i + 1u];
+        if (b0 == 0) {
+            if (b1 == 0) {
+                x = 0;
+                --y;
+                i += 2u;
+            } else if (b1 == 1) {
+                break;
+            } else if (b1 == 2) {
+                if (i + 4u > orig_len)
+                    return;
+                x += (int)src[i + 2u];
+                y -= (int)src[i + 3u];
+                i += 4u;
+            } else {
+                size_t cnt = (size_t)b1;
+                size_t step = 2u + ((cnt + 1u) & ~1u);
+                if (i + step > orig_len)
+                    return;
+                for (size_t k = 0; k < cnt; ++k) {
+                    if (y >= 0 && y < (int)h && x >= 0 && x < (int)w)
+                        grid[y][x] = src[i + 2u + k];
+                    ++x;
+                }
+                i += step;
+            }
+        } else {
+            for (BYTE k = 0; k < b0; ++k) {
+                if (y >= 0 && y < (int)h && x >= 0 && x < (int)w)
+                    grid[y][x] = b1;
+                ++x;
+            }
+            i += 2u;
+        }
+    }
+
+    int removed = 0;
+    int top_y = (int)h;
+    int bot_y = -1;
+    for (int ry = 0; ry < (int)h; ++ry) {
+        for (int rx = 0; rx < (int)w; ++rx) {
+            if (grid[ry][rx] == bad_color) {
+                grid[ry][rx] = 0xFFFFu;
+                ++removed;
+            } else if (grid[ry][rx] != 0xFFFFu) {
+                if (ry < top_y) top_y = ry;
+                if (ry > bot_y) bot_y = ry;
+            }
+        }
+    }
+    if (removed == 0)
+        return;
+
+    BYTE out[512];
+    size_t out_len = 0;
+    if (bot_y < 0) {
+        out[out_len++] = 0x00;
+        out[out_len++] = 0x01;
+    } else {
+        int dy = ((int)h - 1) - bot_y;
+        for (int ry = bot_y; ry >= top_y; --ry) {
+            int cur_x = 0;
+            while (cur_x < (int)w) {
+                int nx = cur_x;
+                while (nx < (int)w && grid[ry][nx] == 0xFFFFu)
+                    ++nx;
+                if (nx >= (int)w)
+                    break;
+
+                int dx = nx - cur_x;
+                if (dx > 0 || dy > 0) {
+                    if (out_len + 4u > orig_len)
+                        return;
+                    out[out_len++] = 0x00;
+                    out[out_len++] = 0x02;
+                    out[out_len++] = (BYTE)dx;
+                    out[out_len++] = (BYTE)dy;
+                    dy = 0;
+                    cur_x = nx;
+                }
+
+                uint16_t col = grid[ry][cur_x];
+                int run = 0;
+                while (cur_x + run < (int)w && grid[ry][cur_x + run] == col && run < 255)
+                    ++run;
+                if (out_len + 2u > orig_len)
+                    return;
+                out[out_len++] = (BYTE)run;
+                out[out_len++] = (BYTE)col;
+                cur_x += run;
+            }
+            if (out_len + 2u > orig_len)
+                return;
+            out[out_len++] = 0x00;
+            out[out_len++] = (ry == top_y) ? 0x01 : 0x00;
+        }
+    }
+
+    BYTE *dst = (BYTE *)font_ptr + off;
+    DWORD old_prot = 0;
+    BOOL changed_prot = VirtualProtect(dst, orig_len, PAGE_READWRITE, &old_prot);
+    memcpy(dst, out, out_len);
+    if (out_len < orig_len)
+        memset(dst + out_len, 0, orig_len - out_len);
+    if (changed_prot)
+        VirtualProtect(dst, orig_len, old_prot, &old_prot);
+}
+
+void settings_menu_patch_fonts(void)
+{
+    if (!g_menu_hooked)
+        return;
+
+    static const uintptr_t font_addrs[4] = {
+        0x004AA408u, /* G_FONT_NORM (376) */
+        0x0049E440u, /* G_FONT_HI   (377) */
+        0x004AA40Cu, /* G_FONT_378  (378) */
+        0x004AA410u  /* G_FONT_379  (379) */
+    };
+    static void *s_patched_fonts[4] = { NULL, NULL, NULL, NULL };
+
+    MEMORY_BASIC_INFORMATION mbi;
+    for (int i = 0; i < 4; ++i) {
+        void *volatile *slot = (void *volatile *)font_addrs[i];
+        if (!VirtualQuery((const void *)slot, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+            continue;
+        void *fp = *slot;
+        if (fp && fp != s_patched_fonts[i]) {
+            patch_ngi_font_strip_color(fp, 0xE0u, 0xF8u);
+            s_patched_fonts[i] = fp;
         }
     }
 }

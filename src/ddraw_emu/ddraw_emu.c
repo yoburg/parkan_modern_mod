@@ -20,6 +20,7 @@ extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
 extern void cursor_fix_on_present(void);
 extern void crash_diag_init(void);
 extern void settings_menu_install_hook(void);
+extern void settings_menu_patch_fonts(void);
 
 typedef struct FakeDDState FakeDDState;
 typedef struct FakeSurface FakeSurface;
@@ -207,6 +208,7 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
 static void present_surface(FakeSurface *s)
 {
     cursor_fix_on_present();
+    settings_menu_patch_fonts();
 
     if (!s || !s->is_primary || !s->pixels)
         return;
