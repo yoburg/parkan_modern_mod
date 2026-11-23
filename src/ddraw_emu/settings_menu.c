@@ -16,7 +16,6 @@
 #include <string.h>
 #include "video_config.h"
 #include "difficulty.h"
-#include "walk3d_wall_slide.h"
 #include "ngi_fade_fix.h"
 
 extern LPARAM cursor_fix_phys_to_game(HWND hwnd, LPARAM lParam);
@@ -1528,7 +1527,6 @@ static int __stdcall hook_Walker_Game(HWND hwnd, void *shared)
     cursor_fix_patch_walk3d_iat();
     difficulty_init();
     walk3d_install_escape_hook();
-    walk3d_wall_slide_init();
     ngi_fade_fix_init();
 
     g_walk3d_pending_action = WALK3D_ACT_NONE;
