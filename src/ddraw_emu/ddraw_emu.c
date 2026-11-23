@@ -15,6 +15,7 @@
 #include <string.h>
 #include "video_config.h"
 #include "difficulty.h"
+#include "ngi_fade_fix.h"
 
 extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
 extern void cursor_fix_on_present(void);
@@ -1455,6 +1456,7 @@ HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pU
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!lplpDD) return DDERR_INVALIDPARAMS;
     crash_diag_init();
+    ngi_fade_fix_init();
     video_config_init();
     settings_menu_install_hook();
     difficulty_init();
