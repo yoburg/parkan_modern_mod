@@ -15,18 +15,31 @@
 #include <string.h>
 #include "walk3d_wall_slide.h"
 
-typedef int (__cdecl *FnWalkMove)(void);
+typedef int  (__cdecl *FnWalkMove)(void);
+typedef void (__cdecl *FnCheckWalls)(void);
 
-static BOOL       g_hooked = FALSE;
-static uintptr_t  g_wbase = 0;
-static FnWalkMove real_move_pass1 = NULL;
-static FnWalkMove real_move_pass2 = NULL;
+typedef struct {
+    float ftx, fty;
+    float fnx, fny;
+    float signed_d;
+    float u;
+    BOOL  is_vertical;
+    BOOL  has_corner;
+    float ctx, cty;
+    float cnx, cny;
+} WallGeom;
 
-static float      g_move_dx = 0.0f;
-static float      g_move_dy = 0.0f;
-static float      g_slide_dx = 0.0f;
-static float      g_slide_dy = 0.0f;
-static BOOL       g_slide_active = FALSE;
+static BOOL         g_hooked = FALSE;
+static uintptr_t    g_wbase = 0;
+static FnWalkMove   real_move_pass1 = NULL;
+static FnWalkMove   real_move_pass2 = NULL;
+static FnCheckWalls real_check_walls = NULL;
+
+static float        g_move_dx = 0.0f;
+static float        g_move_dy = 0.0f;
+static float        g_slide_x = 0.0f;
+static float        g_slide_y = 0.0f;
+static BOOL         g_slide_active = FALSE;
 
 static int __cdecl hook_move_pass1(void)
 {
@@ -41,8 +54,8 @@ static int __cdecl hook_move_pass1(void)
     *p_oy = py;
 
     g_slide_active = FALSE;
-    g_slide_dx = 0.0f;
-    g_slide_dy = 0.0f;
+    g_slide_x = px;
+    g_slide_y = py;
 
     int ret = real_move_pass1();
 
@@ -51,15 +64,443 @@ static int __cdecl hook_move_pass1(void)
     return ret;
 }
 
+static BOOL probe_pos(float cx, float cy, float radius, float *out_dist, int *out_wall)
+{
+    volatile float *p_px = (volatile float *)(g_wbase + 0x8C828u);
+    volatile float *p_py = (volatile float *)(g_wbase + 0x8C82Cu);
+    volatile float *p_dist = (volatile float *)(g_wbase + 0x11F868u);
+    volatile int   *p_wall = (volatile int *)(g_wbase + 0xF5F58u);
+    int cur_sec = *(const volatile int *)(g_wbase + 0xF0A28u);
+
+    if (cur_sec < 0 || !real_check_walls) {
+        if (out_dist) *out_dist = 0.0f;
+        if (out_wall) *out_wall = -1;
+        return FALSE;
+    }
+
+    float saved_px = *p_px;
+    float saved_py = *p_py;
+    float saved_dist = *p_dist;
+    int saved_wall = *p_wall;
+
+    *p_px = cx;
+    *p_py = cy;
+    *p_wall = -1;
+    real_check_walls();
+
+    float d = *p_dist;
+    int w = *p_wall;
+
+    *p_px = saved_px;
+    *p_py = saved_py;
+    *p_dist = saved_dist;
+    *p_wall = saved_wall;
+
+    if (out_dist) *out_dist = d;
+    if (out_wall) *out_wall = w;
+    return (d >= radius);
+}
+
+static BOOL get_wall_geom(const BYTE *walls, const BYTE *verts, int wall_idx,
+                          float px, float py, WallGeom *out)
+{
+    if (wall_idx < 0 || !walls || !verts)
+        return FALSE;
+
+    const BYTE *w = walls + (size_t)wall_idx * 0x80u;
+    int16_t v0 = *(const int16_t *)(w + 8);
+    int16_t v1 = *(const int16_t *)(w + 10);
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    float ex = 0.0f, ey = 0.0f, len2 = 0.0f;
+
+    if (v0 >= 0 && v1 >= 0) {
+        const float *p0 = (const float *)(verts + (size_t)v0 * 32u);
+        const float *p1 = (const float *)(verts + (size_t)v1 * 32u);
+        x0 = p0[0]; y0 = p0[1];
+        x1 = p1[0]; y1 = p1[1];
+        ex = x1 - x0; ey = y1 - y0;
+        len2 = ex * ex + ey * ey;
+    }
+
+    /* Откат к рёбрам полигона (w+0..w+6), если сегмент в w+8..w+10 вырожден в XY. */
+    if (len2 < 1e-4f) {
+        for (int i = 0; i < 4; ++i) {
+            int16_t a = *(const int16_t *)(w + (size_t)i * 2u);
+            int16_t b = *(const int16_t *)(w + (size_t)((i + 1) & 3) * 2u);
+            if (a < 0 || b < 0)
+                continue;
+            const float *pa = (const float *)(verts + (size_t)a * 32u);
+            const float *pb = (const float *)(verts + (size_t)b * 32u);
+            float dx = pb[0] - pa[0];
+            float dy = pb[1] - pa[1];
+            float d2 = dx * dx + dy * dy;
+            if (d2 > len2) {
+                x0 = pa[0]; y0 = pa[1];
+                x1 = pb[0]; y1 = pb[1];
+                ex = dx; ey = dy;
+                len2 = d2;
+            }
+        }
+        if (len2 < 1e-4f)
+            return FALSE;
+    }
+
+    float inv_len = 1.0f / sqrtf(len2);
+    float ftx = ex * inv_len;
+    float fty = ey * inv_len;
+    float fnx = -fty;
+    float fny = ftx;
+    float signed_d = (px - x0) * fnx + (py - y0) * fny;
+    if (signed_d < 0.0f || (fabsf(signed_d) < 1e-2f && (g_move_dx * fnx + g_move_dy * fny) > 0.0f)) {
+        fnx = -fnx;
+        fny = -fny;
+        signed_d = -signed_d;
+    }
+
+    out->ftx = ftx;
+    out->fty = fty;
+    out->fnx = fnx;
+    out->fny = fny;
+    out->signed_d = signed_d;
+    out->u = ((px - x0) * ex + (py - y0) * ey) / len2;
+
+    float wnz = *(const float *)(w + 0x18);
+    out->is_vertical = (w[0x20] == 0) || (fabsf(wnz) < 0.05f);
+
+    out->has_corner = FALSE;
+    out->ctx = 0.0f;
+    out->cty = 0.0f;
+    out->cnx = 0.0f;
+    out->cny = 0.0f;
+    if (out->u <= 0.0f || out->u >= 1.0f) {
+        float cx = (out->u <= 0.0f) ? x0 : x1;
+        float cy = (out->u <= 0.0f) ? y0 : y1;
+        float rx = px - cx;
+        float ry = py - cy;
+        float rlen2 = rx * rx + ry * ry;
+        if (rlen2 >= 1e-4f) {
+            float inv_r = 1.0f / sqrtf(rlen2);
+            out->cnx = rx * inv_r;
+            out->cny = ry * inv_r;
+            out->ctx = -out->cny;
+            out->cty = out->cnx;
+            out->has_corner = TRUE;
+        }
+    }
+    return TRUE;
+}
+
+static void add_unique_wall(int *list, int *count, int cap, int wall_idx)
+{
+    if (wall_idx < 0 || *count >= cap)
+        return;
+    for (int i = 0; i < *count; ++i) {
+        if (list[i] == wall_idx)
+            return;
+    }
+    list[(*count)++] = wall_idx;
+}
+
+static BOOL solve_phase1_face_slide(const BYTE *walls, const BYTE *verts,
+                                    float px, float py, float radius, float move_len,
+                                    int *hit_walls, int *num_hit,
+                                    float *out_x, float *out_y)
+{
+    BOOL found = FALSE;
+    float best_x = px, best_y = py, best_score = 0.0f;
+
+    for (int iter = 0; iter < 4 && iter < *num_hit; ++iter) {
+        WallGeom g;
+        if (!get_wall_geom(walls, verts, hit_walls[iter], px, py, &g))
+            continue;
+
+        float d_n = g_move_dx * g.fnx + g_move_dy * g.fny;
+        float d_t = g_move_dx * g.ftx + g_move_dy * g.fty;
+        if (fabsf(d_t) <= 0.05f * move_len)
+            continue;
+
+        float tx_pos = px + g.ftx * d_t;
+        float ty_pos = py + g.fty * d_t;
+        float pd = 0.0f;
+        int pw = -1;
+
+        if (probe_pos(tx_pos, ty_pos, radius, &pd, &pw)) {
+            float cand_x = tx_pos;
+            float cand_y = ty_pos;
+
+            if (d_n < 0.0f && g.is_vertical && g.u > 0.0f && g.u < 1.0f) {
+                float gap = g.signed_d - (radius + 4.0f);
+                if (gap > 0.0f) {
+                    float max_ci = (-d_n < gap) ? -d_n : gap;
+                    float cx_full = tx_pos - g.fnx * max_ci;
+                    float cy_full = ty_pos - g.fny * max_ci;
+                    if (probe_pos(cx_full, cy_full, radius, NULL, NULL)) {
+                        cand_x = cx_full;
+                        cand_y = cy_full;
+                    } else {
+                        /* Для диагональных перил AABB шире radius: ищем безопасное сближение. */
+                        float lo = 0.0f, hi = max_ci;
+                        for (int k = 0; k < 8; ++k) {
+                            float mid = 0.5f * (lo + hi);
+                            if (probe_pos(tx_pos - g.fnx * mid, ty_pos - g.fny * mid, radius, NULL, NULL))
+                                lo = mid;
+                            else
+                                hi = mid;
+                        }
+                        float safe_ci = (lo > 4.0f) ? (lo - 4.0f) : 0.0f;
+                        float cx_safe = tx_pos - g.fnx * safe_ci;
+                        float cy_safe = ty_pos - g.fny * safe_ci;
+                        if (safe_ci > 0.0f && probe_pos(cx_safe, cy_safe, radius, NULL, NULL)) {
+                            cand_x = cx_safe;
+                            cand_y = cy_safe;
+                        }
+                    }
+                }
+            }
+
+            float sc = (cand_x - px) * g_move_dx + (cand_y - py) * g_move_dy;
+            if (!found || sc > best_score) {
+                best_x = cand_x;
+                best_y = cand_y;
+                best_score = sc;
+                found = TRUE;
+            }
+            if (iter == 0 && g.u > 0.0f && g.u < 1.0f)
+                break;
+        } else {
+            add_unique_wall(hit_walls, num_hit, 8, pw);
+        }
+    }
+
+    if (found) {
+        *out_x = best_x;
+        *out_y = best_y;
+    }
+    return found;
+}
+
+static BOOL solve_phase2a_deflected_slide(const BYTE *walls, const BYTE *verts,
+                                          float px, float py, float radius, float move_len,
+                                          const int *hit_walls, int num_hit,
+                                          float *out_x, float *out_y)
+{
+    BOOL found = FALSE;
+    float best_x = px, best_y = py;
+    float best_abs_dt = -1.0f;
+    float best_push = 0.0f;
+
+    for (int i = 0; i < num_hit; ++i) {
+        WallGeom g;
+        if (!get_wall_geom(walls, verts, hit_walls[i], px, py, &g))
+            continue;
+
+        float d_n = g_move_dx * g.fnx + g_move_dy * g.fny;
+        float d_t = g_move_dx * g.ftx + g_move_dy * g.fty;
+        float abs_dt = fabsf(d_t);
+        if (d_n >= 0.0f || abs_dt <= 0.05f * move_len || g.signed_d >= radius * 1.10f)
+            continue;
+
+        float sdx = g.ftx * d_t;
+        float sdy = g.fty * d_t;
+        float max_push = (move_len < radius * 0.45f) ? move_len : (radius * 0.45f);
+        if (!probe_pos(px + sdx + g.fnx * max_push, py + sdy + g.fny * max_push, radius, NULL, NULL))
+            continue;
+
+        float lo = 0.0f, hi = max_push;
+        for (int k = 0; k < 8; ++k) {
+            float mid = 0.5f * (lo + hi);
+            if (probe_pos(px + sdx + g.fnx * mid, py + sdy + g.fny * mid, radius, NULL, NULL))
+                hi = mid;
+            else
+                lo = mid;
+        }
+
+        float used_push = hi;
+        float padded = (hi + 4.0f < max_push) ? (hi + 4.0f) : hi;
+        if (padded > hi && probe_pos(px + sdx + g.fnx * padded, py + sdy + g.fny * padded, radius, NULL, NULL))
+            used_push = padded;
+
+        if (!found || abs_dt > best_abs_dt + 1e-2f ||
+            (fabsf(abs_dt - best_abs_dt) <= 1e-2f && used_push < best_push)) {
+            best_x = px + sdx + g.fnx * used_push;
+            best_y = py + sdy + g.fny * used_push;
+            best_abs_dt = abs_dt;
+            best_push = used_push;
+            found = TRUE;
+        }
+    }
+
+    if (found) {
+        *out_x = best_x;
+        *out_y = best_y;
+    }
+    return found;
+}
+
+static BOOL solve_phase2b_corner_slide(const BYTE *walls, const BYTE *verts,
+                                       float px, float py, float radius, float move_len,
+                                       const int *hit_walls, int num_hit,
+                                       float *out_x, float *out_y)
+{
+    BOOL found = FALSE;
+    float best_x = px, best_y = py, best_score = 0.0f;
+
+    for (int i = 0; i < num_hit; ++i) {
+        WallGeom g;
+        if (!get_wall_geom(walls, verts, hit_walls[i], px, py, &g) || !g.has_corner)
+            continue;
+
+        float cd_t = g_move_dx * g.ctx + g_move_dy * g.cty;
+        if (fabsf(cd_t) <= 0.05f * move_len)
+            continue;
+
+        float cx_pos = px + g.ctx * cd_t;
+        float cy_pos = py + g.cty * cd_t;
+        if (probe_pos(cx_pos, cy_pos, radius, NULL, NULL)) {
+            float sc = cd_t * cd_t;
+            if (!found || sc > best_score) {
+                best_x = cx_pos;
+                best_y = cy_pos;
+                best_score = sc;
+                found = TRUE;
+            }
+        }
+    }
+
+    if (found) {
+        *out_x = best_x;
+        *out_y = best_y;
+    }
+    return found;
+}
+
+static BOOL solve_phase3a_angular_fan(float px, float py, float radius,
+                                      BOOL has_geom0, const WallGeom *geom0, float wall0_dt,
+                                      float move_len, float *out_x, float *out_y)
+{
+    static const struct { float c; float s; } fan[5] = {
+        { 0.965925826f, 0.258819045f }, /* 15 deg */
+        { 0.866025404f, 0.500000000f }, /* 30 deg */
+        { 0.707106781f, 0.707106781f }, /* 45 deg */
+        { 0.500000000f, 0.866025404f }, /* 60 deg */
+        { 0.258819045f, 0.965925826f }  /* 75 deg */
+    };
+
+    for (int i = 0; i < 5; ++i) {
+        float c = fan[i].c;
+        float s = fan[i].s;
+        float dx_p = c * (g_move_dx * c - g_move_dy * s);
+        float dy_p = c * (g_move_dx * s + g_move_dy * c);
+        float dx_m = c * (g_move_dx * c + g_move_dy * s);
+        float dy_m = c * (-g_move_dx * s + g_move_dy * c);
+
+        BOOL ok_p = probe_pos(px + dx_p, py + dy_p, radius, NULL, NULL);
+        BOOL ok_m = probe_pos(px + dx_m, py + dy_m, radius, NULL, NULL);
+        if (ok_p && !ok_m) {
+            *out_x = px + dx_p;
+            *out_y = py + dy_p;
+            return TRUE;
+        }
+        if (ok_m && !ok_p) {
+            *out_x = px + dx_m;
+            *out_y = py + dy_m;
+            return TRUE;
+        }
+        if (ok_p && ok_m) {
+            if (has_geom0 && fabsf(wall0_dt) > 0.05f * move_len) {
+                float dot_p = (dx_p * geom0->ftx + dy_p * geom0->fty) * wall0_dt;
+                float dot_m = (dx_m * geom0->ftx + dy_m * geom0->fty) * wall0_dt;
+                if (dot_p >= dot_m) {
+                    *out_x = px + dx_p;
+                    *out_y = py + dy_p;
+                } else {
+                    *out_x = px + dx_m;
+                    *out_y = py + dy_m;
+                }
+                return TRUE;
+            }
+            /* Симметричный выбор при отсутствии выделенной касательной нарушил бы симметрию. */
+            break;
+        }
+    }
+    return FALSE;
+}
+
+static void solve_phase3b_fractional_step(float px, float py, float radius,
+                                        BOOL head_on, BOOL has_geom0,
+                                        const WallGeom *geom0, float wall0_dt,
+                                        float move_len, float *out_x, float *out_y)
+{
+    BOOL sliding_tangent = (!head_on && has_geom0 && fabsf(wall0_dt) > 0.05f * move_len);
+    float vx, vy;
+    if (sliding_tangent) {
+        vx = geom0->ftx * wall0_dt;
+        vy = geom0->fty * wall0_dt;
+    } else {
+        vx = g_move_dx;
+        vy = g_move_dy;
+    }
+
+    float vlen = sqrtf(vx * vx + vy * vy);
+    if (vlen <= 8.0f)
+        return;
+
+    float max_alpha = 1.0f;
+    if (!sliding_tangent && has_geom0 && geom0->is_vertical &&
+        geom0->u > 0.0f && geom0->u < 1.0f) {
+        float d_n = vx * geom0->fnx + vy * geom0->fny;
+        if (d_n < -1e-4f) {
+            float gap = geom0->signed_d - (radius + 4.0f);
+            if (gap <= 0.0f)
+                return;
+            float a_gap = gap / (-d_n);
+            if (a_gap < max_alpha)
+                max_alpha = a_gap;
+        }
+    }
+
+    if (max_alpha < 1.0f) {
+        float fx = px + vx * max_alpha;
+        float fy = py + vy * max_alpha;
+        if (probe_pos(fx, fy, radius, NULL, NULL)) {
+            *out_x = fx;
+            *out_y = fy;
+            return;
+        }
+    }
+
+    float lo = 0.0f, hi = max_alpha;
+    for (int k = 0; k < 8; ++k) {
+        float mid = 0.5f * (lo + hi);
+        if (probe_pos(px + vx * mid, py + vy * mid, radius, NULL, NULL))
+            lo = mid;
+        else
+            hi = mid;
+    }
+
+    float dist_keep = lo * vlen - 4.0f;
+    if (dist_keep > 1.0f) {
+        float s = dist_keep / vlen;
+        float fx = px + vx * s;
+        float fy = py + vy * s;
+        if (probe_pos(fx, fy, radius, NULL, NULL)) {
+            *out_x = fx;
+            *out_y = fy;
+        }
+    }
+}
+
 static void __cdecl hook_wall_hit1(int wall_idx)
 {
-    g_slide_dx = 0.0f;
-    g_slide_dy = 0.0f;
+    float px = *(const volatile float *)(g_wbase + 0x8C828u);
+    float py = *(const volatile float *)(g_wbase + 0x8C82Cu);
+
+    g_slide_x = px;
+    g_slide_y = py;
     g_slide_active = TRUE;
 
-    if ((g_move_dx * g_move_dx + g_move_dy * g_move_dy) <= 1e-4f)
-        return;
-    if (wall_idx < 0)
+    float move_len2 = g_move_dx * g_move_dx + g_move_dy * g_move_dy;
+    if (move_len2 <= 1e-4f || wall_idx < 0)
         return;
 
     float dist   = *(const volatile float *)(g_wbase + 0x11F868u);
@@ -69,75 +510,39 @@ static void __cdecl hook_wall_hit1(int wall_idx)
 
     const BYTE *walls = *(const BYTE *const volatile *)(g_wbase + 0x678F0u);
     const BYTE *verts = *(const BYTE *const volatile *)(g_wbase + 0x78F70u);
-    if (!walls || !verts)
+    int cur_sec = *(const volatile int *)(g_wbase + 0xF0A28u);
+    if (!walls || !verts || cur_sec < 0)
         return;
 
-    const BYTE *w = walls + (size_t)wall_idx * 0x80u;
-    int16_t v0 = *(const int16_t *)(w + 8);
-    int16_t v1 = *(const int16_t *)(w + 10);
-    float wnz = *(const float *)(w + 0x18);
-    if (v0 < 0 || v1 < 0)
+    float move_len = sqrtf(move_len2);
+    int hit_walls[8];
+    int num_hit = 1;
+    hit_walls[0] = wall_idx;
+
+    WallGeom geom0;
+    BOOL has_geom0 = get_wall_geom(walls, verts, wall_idx, px, py, &geom0);
+    float wall0_dt = has_geom0 ? (g_move_dx * geom0.ftx + g_move_dy * geom0.fty) : 0.0f;
+
+    if (solve_phase1_face_slide(walls, verts, px, py, radius, move_len,
+                                hit_walls, &num_hit, &g_slide_x, &g_slide_y))
         return;
 
-    const float *p0 = (const float *)(verts + (size_t)v0 * 32u);
-    const float *p1 = (const float *)(verts + (size_t)v1 * 32u);
-    float x0 = p0[0], y0 = p0[1];
-    float x1 = p1[0], y1 = p1[1];
-
-    float px = *(const volatile float *)(g_wbase + 0x8C828u);
-    float py = *(const volatile float *)(g_wbase + 0x8C82Cu);
-
-    float ex = x1 - x0;
-    float ey = y1 - y0;
-    float len2 = ex * ex + ey * ey;
-    if (len2 < 1e-4f)
+    if (solve_phase2a_deflected_slide(walls, verts, px, py, radius, move_len,
+                                      hit_walls, num_hit, &g_slide_x, &g_slide_y))
         return;
 
-    float u = ((px - x0) * ex + (py - y0) * ey) / len2;
+    if (solve_phase2b_corner_slide(walls, verts, px, py, radius, move_len,
+                                   hit_walls, num_hit, &g_slide_x, &g_slide_y))
+        return;
 
-    float nx, ny, tx, ty, dist0;
-    if (u > 0.0f && u < 1.0f) {
-        float inv_len = 1.0f / sqrtf(len2);
-        tx = ex * inv_len;
-        ty = ey * inv_len;
-        nx = -ty;
-        ny = tx;
+    BOOL head_on = has_geom0 && geom0.u > 0.0f && geom0.u < 1.0f &&
+                   fabsf(wall0_dt) <= 0.05f * move_len;
+    if (!head_on && solve_phase3a_angular_fan(px, py, radius, has_geom0, &geom0, wall0_dt,
+                                              move_len, &g_slide_x, &g_slide_y))
+        return;
 
-        float cx = x0 + u * ex;
-        float cy = y0 + u * ey;
-        float rx = px - cx;
-        float ry = py - cy;
-        dist0 = sqrtf(rx * rx + ry * ry);
-        if (rx * nx + ry * ny < 0.0f) {
-            nx = -nx;
-            ny = -ny;
-        }
-    } else {
-        float cx = (u <= 0.0f) ? x0 : x1;
-        float cy = (u <= 0.0f) ? y0 : y1;
-        float rx = px - cx;
-        float ry = py - cy;
-        dist0 = sqrtf(rx * rx + ry * ry);
-        if (dist0 < 1e-4f)
-            return;
-        nx = rx / dist0;
-        ny = ry / dist0;
-        tx = -ny;
-        ty = nx;
-    }
-
-    float d_n = g_move_dx * nx + g_move_dy * ny;
-    float d_t = g_move_dx * tx + g_move_dy * ty;
-    if (d_n < 0.0f) {
-        float close_in = 0.0f;
-        if (fabsf(wnz) < 0.05f) {
-            float gap = dist0 - (radius + 4.0f);
-            if (gap > 0.0f)
-                close_in = (-d_n < gap) ? -d_n : gap;
-        }
-        g_slide_dx = tx * d_t - nx * close_in;
-        g_slide_dy = ty * d_t - ny * close_in;
-    }
+    solve_phase3b_fractional_step(px, py, radius, head_on, has_geom0, &geom0, wall0_dt,
+                                  move_len, &g_slide_x, &g_slide_y);
 }
 
 static int __cdecl hook_move_pass2(void)
@@ -152,12 +557,10 @@ static int __cdecl hook_move_pass2(void)
     volatile float *p_ox = (volatile float *)(g_wbase + 0x7910Cu);
     volatile float *p_oy = (volatile float *)(g_wbase + 0x79110u);
 
-    float px = *p_px;
-    float py = *p_py;
-    *p_ox = px;
-    *p_oy = py;
-    *p_px = px + g_slide_dx;
-    *p_py = py + g_slide_dy;
+    *p_ox = *p_px;
+    *p_oy = *p_py;
+    *p_px = g_slide_x;
+    *p_py = g_slide_y;
     return 0;
 }
 
@@ -198,9 +601,21 @@ void walk3d_wall_slide_init(void)
             return;
     }
 
+    const BYTE *p_chk = (const BYTE *)(wbase + 0x1CB60u);
+    static const BYTE chk_hdr[5] = { 0x83, 0xEC, 0x10, 0x8B, 0x0D };
+    uint32_t chk_var = 0;
+    if (!VirtualQuery(p_chk, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+        return;
+    if (memcmp(p_chk, chk_hdr, 5) != 0)
+        return;
+    memcpy(&chk_var, p_chk + 5, sizeof(chk_var));
+    if (chk_var != (uint32_t)(wbase + 0x163B30u))
+        return;
+
     g_wbase = wbase;
     real_move_pass1 = (FnWalkMove)(wbase + 0x194B0u);
     real_move_pass2 = (FnWalkMove)(wbase + 0x19DD0u);
+    real_check_walls = (FnCheckWalls)(wbase + 0x1CB60u);
 
     for (int i = 0; i < 5; ++i) {
         BYTE *p = (BYTE *)(wbase + sites[i].rva);
