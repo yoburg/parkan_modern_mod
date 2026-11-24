@@ -4,6 +4,7 @@ add_library(ddraw_emu SHARED
     crash_diag.c
     video_config.c
     difficulty.c
+    walk3d_wall_slide.c
     ngi_fade_fix.c
     settings_menu.c
     ddraw_emu.def
