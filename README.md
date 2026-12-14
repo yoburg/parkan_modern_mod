@@ -11,13 +11,15 @@
 Мод автоматически распознаёт бинарники игры и подключает соответствующую локализацию интерфейса настроек (**Русский** / **English**) и таблицы адресов:
 
 Проверенные версии игры:
-|**Паркан: Хроники Империи — Первое издание** (First Edition, июль 1997) | RU | 
-|**Паркан: Хроники Империи — Второе издание** (оригинальный CD / переиздание) | RU |
-|**Паркан: Хроники Империи — Золотое издание** (Gold Edition) | RU | 
-|**Parkan: The Imperial Chronicles (GOG)** | RU |
-|**Parkan: The Imperial Chronicles (GOG)** | ENG |
-|**Parkan: The Imperial Chronicles (Steam)** | RU |
-|**Parkan: The Imperial Chronicles (Steam)** | ENG |
+| Издание | Язык |
+| --- | --- |
+| Паркан: Хроники Империи — Первое издание (First Edition, июль 1997) | RU |
+| Паркан: Хроники Империи — Второе издание (оригинальный CD / переиздание) | RU |
+| Паркан: Хроники Империи — Золотое издание (Gold Edition) | RU |
+| Parkan: The Imperial Chronicles (GOG) | RU |
+| Parkan: The Imperial Chronicles (GOG) | ENG |
+| Parkan: The Imperial Chronicles (Steam) | RU |
+| Parkan: The Imperial Chronicles (Steam) | ENG |
 
 ---
 
