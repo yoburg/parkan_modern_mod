@@ -16,11 +16,8 @@
 | Паркан: Хроники Империи — Первое издание (First Edition, июль 1997) | RU |
 | Паркан: Хроники Империи — Второе издание (оригинальный CD / переиздание) | RU |
 | Паркан: Хроники Империи — Золотое издание (Gold Edition) | RU |
-| Parkan: The Imperial Chronicles (GOG) | RU |
-| Parkan: The Imperial Chronicles (GOG) | ENG |
-| Parkan: The Imperial Chronicles (Steam) | RU |
-| Parkan: The Imperial Chronicles (Steam) | ENG |
-
+| Parkan: The Imperial Chronicles (GOG) | RU/ENG |
+| Parkan: The Imperial Chronicles (Steam) | RU/ENG |
 ---
 
 ## Основные изменения
