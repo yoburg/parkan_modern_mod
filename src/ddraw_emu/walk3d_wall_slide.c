@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "walk3d_wall_slide.h"
+#include "game_ver.h"
 
 typedef int  (__cdecl *FnWalkMove)(void);
 typedef void (__cdecl *FnCheckWalls)(void);
@@ -81,10 +82,10 @@ static void record_slide_result(float px, float py, float sx, float sy)
 
 static int __cdecl hook_move_pass1(void)
 {
-    volatile float *p_px = (volatile float *)(g_wbase + 0x8C828u);
-    volatile float *p_py = (volatile float *)(g_wbase + 0x8C82Cu);
-    volatile float *p_ox = (volatile float *)(g_wbase + 0x7910Cu);
-    volatile float *p_oy = (volatile float *)(g_wbase + 0x79110u);
+    volatile float *p_px = (volatile float *)(g_wbase + WR(0x8C828u));
+    volatile float *p_py = (volatile float *)(g_wbase + WR(0x8C82Cu));
+    volatile float *p_ox = (volatile float *)(g_wbase + WR(0x7910Cu));
+    volatile float *p_oy = (volatile float *)(g_wbase + WR(0x79110u));
 
     if (!g_hit_this_frame) {
         ++g_no_hit_frames;
@@ -106,6 +107,59 @@ static int __cdecl hook_move_pass1(void)
 
     int ret = real_move_pass1();
 
+    /*
+     * В оригинальном WALK3D (0x100197D1..0x10019902) при активном стрейфе влево/вправо
+     * происходит ранний ret, полностью блокирующий обработку Вперёд/Назад (10163B54/10163B58).
+     * Если одновременно зажаты стрейф и Вперёд/Назад — объединяем векторы и нормируем на speed.
+     */
+    {
+        volatile BYTE *p_left      = (volatile BYTE *)(g_wbase + WR(0x163B4Cu));
+        volatile BYTE *p_right     = (volatile BYTE *)(g_wbase + WR(0x163B50u));
+        volatile BYTE *p_fwd       = (volatile BYTE *)(g_wbase + WR(0x163B54u));
+        volatile BYTE *p_bwd       = (volatile BYTE *)(g_wbase + WR(0x163B58u));
+        volatile BYTE *p_stop_l    = (volatile BYTE *)(g_wbase + WR(0x163B5Cu));
+        volatile BYTE *p_stop_r    = (volatile BYTE *)(g_wbase + WR(0x163B60u));
+        volatile BYTE *p_stop_fwd  = (volatile BYTE *)(g_wbase + WR(0x163B64u));
+        volatile BYTE *p_stop_bwd  = (volatile BYTE *)(g_wbase + WR(0x163B68u));
+        int strafe_mode = *(const volatile int *)(g_wbase + WR(0x163B40u));
+        int force_left  = *(const volatile int *)(g_wbase + WR(0x154CFCu));
+
+        BOOL did_strafe_l = ((*p_left != 0 && strafe_mode != 0 && *p_stop_l == 0) || force_left != 0);
+        BOOL did_strafe_r = (!did_strafe_l && *p_right != 0 && strafe_mode != 0 && *p_stop_r == 0);
+        if (did_strafe_l || did_strafe_r) {
+            if (*p_fwd != 0 && *p_stop_fwd != 0) {
+                *p_fwd = 0;
+                *p_stop_fwd = 0;
+            }
+            if (*p_bwd != 0 && *p_stop_bwd != 0) {
+                *p_bwd = 0;
+                *p_stop_bwd = 0;
+            }
+            int fwd_dir = (*p_fwd != 0 ? 1 : 0) - (*p_bwd != 0 ? 1 : 0);
+            if (fwd_dir != 0) {
+                float sx = *p_px - px;
+                float sy = *p_py - py;
+                float slen = sqrtf(sx * sx + sy * sy);
+                if (slen > 1e-4f) {
+                    float cos_yaw = *(const volatile float *)(g_wbase + WR(0x11F81Cu));
+                    float sin_yaw = *(const volatile float *)(g_wbase + WR(0x11F8F0u));
+                    float fx = (float)fwd_dir * cos_yaw * slen;
+                    float fy = (float)fwd_dir * sin_yaw * slen;
+                    float cx = sx + fx;
+                    float cy = sy + fy;
+                    float clen = sqrtf(cx * cx + cy * cy);
+                    if (clen > 1e-4f) {
+                        float k = slen / clen;
+                        *p_px = px + cx * k;
+                        *p_py = py + cy * k;
+                        *p_ox = px;
+                        *p_oy = py;
+                    }
+                }
+            }
+        }
+    }
+
     g_move_dx = *p_px - px;
     g_move_dy = *p_py - py;
 
@@ -122,11 +176,11 @@ static int __cdecl hook_move_pass1(void)
 
 static BOOL probe_pos(float cx, float cy, float radius, float *out_dist, int *out_wall)
 {
-    volatile float *p_px = (volatile float *)(g_wbase + 0x8C828u);
-    volatile float *p_py = (volatile float *)(g_wbase + 0x8C82Cu);
-    volatile float *p_dist = (volatile float *)(g_wbase + 0x11F868u);
-    volatile int   *p_wall = (volatile int *)(g_wbase + 0xF5F58u);
-    int cur_sec = *(const volatile int *)(g_wbase + 0xF0A28u);
+    volatile float *p_px = (volatile float *)(g_wbase + WR(0x8C828u));
+    volatile float *p_py = (volatile float *)(g_wbase + WR(0x8C82Cu));
+    volatile float *p_dist = (volatile float *)(g_wbase + WR(0x11F868u));
+    volatile int   *p_wall = (volatile int *)(g_wbase + WR(0xF5F58u));
+    int cur_sec = *(const volatile int *)(g_wbase + WR(0xF0A28u));
 
     if (cur_sec < 0 || !real_check_walls) {
         if (out_dist) *out_dist = 0.0f;
@@ -672,8 +726,8 @@ static void solve_phase3b_fractional_step(float px, float py, float radius,
 
 static void __cdecl hook_wall_hit1(int wall_idx)
 {
-    float px = *(const volatile float *)(g_wbase + 0x8C828u);
-    float py = *(const volatile float *)(g_wbase + 0x8C82Cu);
+    float px = *(const volatile float *)(g_wbase + WR(0x8C828u));
+    float py = *(const volatile float *)(g_wbase + WR(0x8C82Cu));
 
     g_slide_x = px;
     g_slide_y = py;
@@ -683,14 +737,14 @@ static void __cdecl hook_wall_hit1(int wall_idx)
     if (move_len2 <= 1e-4f || wall_idx < 0)
         return;
 
-    float dist   = *(const volatile float *)(g_wbase + 0x11F868u);
-    float radius = *(const volatile float *)(g_wbase + 0x79104u);
+    float dist   = *(const volatile float *)(g_wbase + WR(0x11F868u));
+    float radius = *(const volatile float *)(g_wbase + WR(0x79104u));
     if (dist >= radius)
         return;
 
-    const BYTE *walls = *(const BYTE *const volatile *)(g_wbase + 0x678F0u);
-    const BYTE *verts = *(const BYTE *const volatile *)(g_wbase + 0x78F70u);
-    int cur_sec = *(const volatile int *)(g_wbase + 0xF0A28u);
+    const BYTE *walls = *(const BYTE *const volatile *)(g_wbase + WR(0x678F0u));
+    const BYTE *verts = *(const BYTE *const volatile *)(g_wbase + WR(0x78F70u));
+    int cur_sec = *(const volatile int *)(g_wbase + WR(0xF0A28u));
     if (!walls || !verts || cur_sec < 0)
         return;
 
@@ -741,17 +795,17 @@ static void __cdecl hook_wall_hit1(int wall_idx)
 static int __cdecl hook_move_pass2(void)
 {
     if (!g_slide_active) {
-        if (*(const volatile BYTE *)(g_wbase + 0x163B9Cu) != 0)
+        if (*(const volatile BYTE *)(g_wbase + WR(0x163B9Cu)) != 0)
             return real_move_pass2();
-        hook_wall_hit1(*(const volatile int *)(g_wbase + 0xF5F58u));
+        hook_wall_hit1(*(const volatile int *)(g_wbase + WR(0xF5F58u)));
     }
 
     g_slide_active = FALSE;
 
-    volatile float *p_px = (volatile float *)(g_wbase + 0x8C828u);
-    volatile float *p_py = (volatile float *)(g_wbase + 0x8C82Cu);
-    volatile float *p_ox = (volatile float *)(g_wbase + 0x7910Cu);
-    volatile float *p_oy = (volatile float *)(g_wbase + 0x79110u);
+    volatile float *p_px = (volatile float *)(g_wbase + WR(0x8C828u));
+    volatile float *p_py = (volatile float *)(g_wbase + WR(0x8C82Cu));
+    volatile float *p_ox = (volatile float *)(g_wbase + WR(0x7910Cu));
+    volatile float *p_oy = (volatile float *)(g_wbase + WR(0x79110u));
 
     *p_ox = *p_px;
     *p_oy = *p_py;
@@ -767,7 +821,7 @@ static void __cdecl hook_wall_hit2(int wall_idx)
 
 typedef struct {
     DWORD       rva;
-    BYTE        expected[5];
+    DWORD       target_rva;
     const void *hook_fn;
 } WallCallSite;
 
@@ -781,23 +835,22 @@ void walk3d_wall_slide_init(void)
         return;
 
     static const WallCallSite sites[5] = {
-        { 0x1E757u, { 0xE8, 0x54, 0xAD, 0xFF, 0xFF }, hook_move_pass1 },
-        { 0x1E75Eu, { 0xE8, 0x6D, 0xB6, 0xFF, 0xFF }, hook_move_pass1 },
-        { 0x1F141u, { 0xE8, 0xBA, 0x1C, 0x00, 0x00 }, hook_wall_hit1  },
-        { 0x1F299u, { 0xE8, 0x32, 0xAB, 0xFF, 0xFF }, hook_move_pass2 },
-        { 0x1F5D8u, { 0xE8, 0x23, 0x18, 0x00, 0x00 }, hook_wall_hit2  }
+        { 0x1E757u, 0x194B0u, hook_move_pass1 },
+        { 0x1E75Eu, 0x19DD0u, hook_move_pass1 },
+        { 0x1F141u, 0x20E00u, hook_wall_hit1  },
+        { 0x1F299u, 0x19DD0u, hook_move_pass2 },
+        { 0x1F5D8u, 0x20E00u, hook_wall_hit2  }
     };
 
     MEMORY_BASIC_INFORMATION mbi;
     for (int i = 0; i < 5; ++i) {
-        const BYTE *p = (const BYTE *)(wbase + sites[i].rva);
-        if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
-            return;
-        if (memcmp(p, sites[i].expected, 5) != 0)
+        const BYTE *p = (const BYTE *)(wbase + WR(sites[i].rva));
+        uintptr_t target = wbase + WR(sites[i].target_rva);
+        if (!game_verify_e8_call(p, target))
             return;
     }
 
-    const BYTE *p_chk = (const BYTE *)(wbase + 0x1CB60u);
+    const BYTE *p_chk = (const BYTE *)(wbase + WR(0x1CB60u));
     static const BYTE chk_hdr[5] = { 0x83, 0xEC, 0x10, 0x8B, 0x0D };
     uint32_t chk_var = 0;
     if (!VirtualQuery(p_chk, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
@@ -805,16 +858,16 @@ void walk3d_wall_slide_init(void)
     if (memcmp(p_chk, chk_hdr, 5) != 0)
         return;
     memcpy(&chk_var, p_chk + 5, sizeof(chk_var));
-    if (chk_var != (uint32_t)(wbase + 0x163B30u))
+    if (chk_var != (uint32_t)(wbase + WR(0x163B30u)))
         return;
 
     g_wbase = wbase;
-    real_move_pass1 = (FnWalkMove)(wbase + 0x194B0u);
-    real_move_pass2 = (FnWalkMove)(wbase + 0x19DD0u);
-    real_check_walls = (FnCheckWalls)(wbase + 0x1CB60u);
+    real_move_pass1 = (FnWalkMove)(wbase + WR(0x194B0u));
+    real_move_pass2 = (FnWalkMove)(wbase + WR(0x19DD0u));
+    real_check_walls = (FnCheckWalls)(wbase + WR(0x1CB60u));
 
     for (int i = 0; i < 5; ++i) {
-        BYTE *p = (BYTE *)(wbase + sites[i].rva);
+        BYTE *p = (BYTE *)(wbase + WR(sites[i].rva));
         DWORD old_prot = 0;
         if (VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
             int32_t rel = (int32_t)((uintptr_t)sites[i].hook_fn - ((uintptr_t)p + 5u));

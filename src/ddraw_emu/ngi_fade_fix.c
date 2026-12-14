@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "ngi_fade_fix.h"
+#include "game_ver.h"
 
 typedef void  (__fastcall *FnNgiUpdateFade)(BYTE *ctx, void *unused_edx);
 typedef void *(__cdecl *FnNgiMalloc)(size_t size);
@@ -59,7 +60,7 @@ static void *__cdecl hook_ngi_alloc_fade(size_t size)
 
 typedef struct {
     DWORD       rva;
-    BYTE        expected[5];
+    DWORD       target_rva;
     const void *hook_fn;
 } NgiCallSite;
 
@@ -77,42 +78,56 @@ void ngi_fade_fix_init(void)
     static const BYTE exp_update_fade[9] = {
         0x83, 0xEC, 0x0C, 0x53, 0x56, 0x8B, 0x71, 0x58, 0x57
     };
+    static const BYTE exp_update_fade_jun97[9] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x8B, 0x51, 0x58
+    };
     static const BYTE exp_malloc[8] = {
         0x8B, 0x44, 0x24, 0x04, 0x6A, 0x01, 0x50, 0xE8
     };
-    static const NgiCallSite sites[4] = {
-        { 0x027C2u, { 0xE8, 0x89, 0xEB, 0xFF, 0xFF }, hook_ngi_update_fade },
-        { 0x02855u, { 0xE8, 0xF6, 0xEA, 0xFF, 0xFF }, hook_ngi_update_fade },
-        { 0x14DA3u, { 0xE8, 0xA8, 0xC5, 0xFE, 0xFF }, hook_ngi_update_fade },
-        { 0x015E0u, { 0xE8, 0x1B, 0x5A, 0x01, 0x00 }, hook_ngi_alloc_fade  }
+    static const NgiCallSite sites_std[4] = {
+        { 0x027C2u, 0x01350u, hook_ngi_update_fade },
+        { 0x02855u, 0x01350u, hook_ngi_update_fade },
+        { 0x14DA3u, 0x01350u, hook_ngi_update_fade },
+        { 0x015E0u, 0x17000u, hook_ngi_alloc_fade  }
+    };
+    static const NgiCallSite sites_jun97[3] = {
+        { 0x02339u, 0x01350u, hook_ngi_update_fade },
+        { 0x0DF16u, 0x01350u, hook_ngi_update_fade },
+        { 0x015C5u, 0x131C0u, hook_ngi_alloc_fade  }
     };
 
+    BOOL is_jun97 = game_is_ngi32_jun97();
+    const NgiCallSite *sites = is_jun97 ? sites_jun97 : sites_std;
+    int num_sites = is_jun97 ? 3 : 4;
+
     MEMORY_BASIC_INFORMATION mbi;
-    const BYTE *p_update = (const BYTE *)(nbase + 0x01350u);
+    const BYTE *p_update = (const BYTE *)(nbase + NR(0x01350u));
     if (!VirtualQuery(p_update, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
         return;
-    if (memcmp(p_update, exp_update_fade, sizeof(exp_update_fade)) != 0)
+    if (memcmp(p_update, is_jun97 ? exp_update_fade_jun97 : exp_update_fade, 9) != 0)
         return;
 
-    const BYTE *p_malloc = (const BYTE *)(nbase + 0x17000u);
+    const BYTE *p_malloc = (const BYTE *)(nbase + NR(0x17000u));
     if (!VirtualQuery(p_malloc, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
         return;
     if (memcmp(p_malloc, exp_malloc, sizeof(exp_malloc)) != 0)
         return;
 
-    for (int i = 0; i < 4; ++i) {
-        const BYTE *p = (const BYTE *)(nbase + sites[i].rva);
-        if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
-            return;
-        if (memcmp(p, sites[i].expected, 5) != 0)
+    for (int i = 0; i < num_sites; ++i) {
+        DWORD srva = is_jun97 ? sites[i].rva        : NR(sites[i].rva);
+        DWORD trva = is_jun97 ? sites[i].target_rva : NR(sites[i].target_rva);
+        const BYTE *p = (const BYTE *)(nbase + srva);
+        uintptr_t target = nbase + trva;
+        if (!game_verify_e8_call(p, target))
             return;
     }
 
     real_ngi_update_fade = (FnNgiUpdateFade)p_update;
     real_ngi_malloc = (FnNgiMalloc)p_malloc;
 
-    for (int i = 0; i < 4; ++i) {
-        BYTE *p = (BYTE *)(nbase + sites[i].rva);
+    for (int i = 0; i < num_sites; ++i) {
+        DWORD srva = is_jun97 ? sites[i].rva : NR(sites[i].rva);
+        BYTE *p = (BYTE *)(nbase + srva);
         DWORD old_prot = 0;
         if (VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
             int32_t rel = (int32_t)((uintptr_t)sites[i].hook_fn - ((uintptr_t)p + 5u));

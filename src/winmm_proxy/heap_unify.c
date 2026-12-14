@@ -23,10 +23,20 @@ static SbhRegion g_sbh_regions[MAX_SBH_REGIONS];
 static volatile LONG g_sbh_count = 0;
 static BOOL g_unify_done = FALSE;
 
+static HANDLE (WINAPI *k32_HeapCreate)(DWORD flOptions, SIZE_T dwInitialSize, SIZE_T dwMaximumSize) = NULL;
+static BOOL   (WINAPI *k32_HeapDestroy)(HANDLE hHeap) = NULL;
+static BOOL   (WINAPI *k32_HeapFree)(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem) = NULL;
+static LPVOID (WINAPI *k32_VirtualAlloc)(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) = NULL;
+
 static HANDLE (WINAPI *real_HeapCreate)(DWORD flOptions, SIZE_T dwInitialSize, SIZE_T dwMaximumSize) = NULL;
 static BOOL   (WINAPI *real_HeapDestroy)(HANDLE hHeap) = NULL;
 static BOOL   (WINAPI *real_HeapFree)(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem) = NULL;
 static LPVOID (WINAPI *real_VirtualAlloc)(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) = NULL;
+
+static BOOL g_shimmed_create = FALSE;
+static BOOL g_shimmed_destroy = FALSE;
+static BOOL g_shimmed_free = FALSE;
+static BOOL g_shimmed_valloc = FALSE;
 
 static BOOL is_sbh_addr(LPCVOID ptr)
 {
@@ -43,20 +53,25 @@ static BOOL is_sbh_addr(LPCVOID ptr)
     return FALSE;
 }
 
+static HANDLE g_shared_game_heap = NULL;
+
 static HANDLE WINAPI hook_HeapCreate(DWORD flOptions, SIZE_T dwInitialSize, SIZE_T dwMaximumSize)
 {
     (void)flOptions;
     (void)dwInitialSize;
     (void)dwMaximumSize;
-    HANDLE h = GetProcessHeap();
-    if (h)
-        return h;
-    return real_HeapCreate ? real_HeapCreate(flOptions, dwInitialSize, dwMaximumSize) : NULL;
+    if (!g_shared_game_heap) {
+        if (real_HeapCreate)
+            g_shared_game_heap = real_HeapCreate(0, 0, 0);
+        if (!g_shared_game_heap)
+            g_shared_game_heap = GetProcessHeap();
+    }
+    return g_shared_game_heap;
 }
 
 static BOOL WINAPI hook_HeapDestroy(HANDLE hHeap)
 {
-    if (!hHeap || hHeap == GetProcessHeap())
+    if (!hHeap || hHeap == GetProcessHeap() || hHeap == g_shared_game_heap)
         return TRUE;
     return real_HeapDestroy ? real_HeapDestroy(hHeap) : TRUE;
 }
@@ -81,7 +96,7 @@ static BOOL WINAPI hook_HeapFree(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem)
     if (is_sbh_addr(lpMem))
         return TRUE;
     if (!hHeap)
-        hHeap = GetProcessHeap();
+        hHeap = g_shared_game_heap ? g_shared_game_heap : GetProcessHeap();
     return real_HeapFree(hHeap, dwFlags, lpMem);
 }
 
@@ -117,16 +132,37 @@ static void patch_heap_iat(HMODULE mod)
             if (!(orig->u1.Ordinal & IMAGE_ORDINAL_FLAG)) {
                 IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME *)(base + orig->u1.AddressOfData);
                 const char *fn = (const char *)ibn->Name;
-                if (strcmp(fn, "HeapCreate") == 0)
+                if (strcmp(fn, "HeapCreate") == 0) {
+                    DWORD_PTR cur = iat->u1.Function;
+                    if (!g_shimmed_create && cur && cur != (DWORD_PTR)hook_HeapCreate && cur != (DWORD_PTR)k32_HeapCreate) {
+                        real_HeapCreate = (HANDLE (WINAPI *)(DWORD, SIZE_T, SIZE_T))cur;
+                        g_shimmed_create = TRUE;
+                    }
                     target = (void *)hook_HeapCreate;
-                else if (strcmp(fn, "HeapDestroy") == 0)
+                } else if (strcmp(fn, "HeapDestroy") == 0) {
+                    DWORD_PTR cur = iat->u1.Function;
+                    if (!g_shimmed_destroy && cur && cur != (DWORD_PTR)hook_HeapDestroy && cur != (DWORD_PTR)k32_HeapDestroy) {
+                        real_HeapDestroy = (BOOL (WINAPI *)(HANDLE))cur;
+                        g_shimmed_destroy = TRUE;
+                    }
                     target = (void *)hook_HeapDestroy;
-                else if (strcmp(fn, "HeapFree") == 0 && real_HeapFree)
+                } else if (strcmp(fn, "HeapFree") == 0 && real_HeapFree) {
+                    DWORD_PTR cur = iat->u1.Function;
+                    if (!g_shimmed_free && cur && cur != (DWORD_PTR)hook_HeapFree && cur != (DWORD_PTR)k32_HeapFree) {
+                        real_HeapFree = (BOOL (WINAPI *)(HANDLE, DWORD, LPVOID))cur;
+                        g_shimmed_free = TRUE;
+                    }
                     target = (void *)hook_HeapFree;
-                else if (strcmp(fn, "VirtualAlloc") == 0 && real_VirtualAlloc)
+                } else if (strcmp(fn, "VirtualAlloc") == 0 && real_VirtualAlloc) {
+                    DWORD_PTR cur = iat->u1.Function;
+                    if (!g_shimmed_valloc && cur && cur != (DWORD_PTR)hook_VirtualAlloc && cur != (DWORD_PTR)k32_VirtualAlloc) {
+                        real_VirtualAlloc = (LPVOID (WINAPI *)(LPVOID, SIZE_T, DWORD, DWORD))cur;
+                        g_shimmed_valloc = TRUE;
+                    }
                     target = (void *)hook_VirtualAlloc;
+                }
             }
-            if (target) {
+            if (target && iat->u1.Function != (DWORD_PTR)target) {
                 DWORD old_prot = 0;
                 if (VirtualProtect(&iat->u1.Function, sizeof(DWORD_PTR), PAGE_READWRITE, &old_prot)) {
                     iat->u1.Function = (DWORD_PTR)target;
@@ -139,18 +175,21 @@ static void patch_heap_iat(HMODULE mod)
 
 void heap_unify_init(void)
 {
-    if (g_unify_done)
-        return;
-    g_unify_done = TRUE;
+    if (!g_unify_done) {
+        HMODULE k32 = GetModuleHandleA("KERNEL32.dll");
+        if (!k32)
+            return;
 
-    HMODULE k32 = GetModuleHandleA("KERNEL32.dll");
-    if (!k32)
-        return;
-
-    real_HeapCreate   = (void *)GetProcAddress(k32, "HeapCreate");
-    real_HeapDestroy  = (void *)GetProcAddress(k32, "HeapDestroy");
-    real_HeapFree     = (void *)GetProcAddress(k32, "HeapFree");
-    real_VirtualAlloc = (void *)GetProcAddress(k32, "VirtualAlloc");
+        k32_HeapCreate    = (void *)GetProcAddress(k32, "HeapCreate");
+        k32_HeapDestroy   = (void *)GetProcAddress(k32, "HeapDestroy");
+        k32_HeapFree      = (void *)GetProcAddress(k32, "HeapFree");
+        k32_VirtualAlloc  = (void *)GetProcAddress(k32, "VirtualAlloc");
+        real_HeapCreate   = k32_HeapCreate;
+        real_HeapDestroy  = k32_HeapDestroy;
+        real_HeapFree     = k32_HeapFree;
+        real_VirtualAlloc = k32_VirtualAlloc;
+        g_unify_done = TRUE;
+    }
 
     static const char *const kMods[] = {
         NULL,

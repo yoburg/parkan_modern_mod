@@ -11,6 +11,7 @@
 
 typedef struct {
     int master;
+    int pause_max;
     int music;
     int effects;
     int video;
@@ -46,8 +47,10 @@ static BOOL             g_cfg_loaded = FALSE;
 static DWORD            g_role_tls = TLS_OUT_OF_INDEXES;
 static char             g_ini_path[MAX_PATH] = "setting.ini";
 
-static AudioConfig      g_cfg = { 100, 100, 100, 100 };
+static AudioConfig      g_cfg = { 100, 20, 100, 100, 100 };
+static int              g_pause_master_cap = 100;
 static volatile LONG    g_music_gain_q16 = 65536;
+static volatile LONG    g_music_db = DSBVOLUME_MAX;
 static LONG             g_sfx_db = DSBVOLUME_MAX;
 static LONG             g_video_db = DSBVOLUME_MAX;
 static LONG             g_vol_gen = 1;
@@ -93,12 +96,19 @@ static LONG compute_ds_db(int master, int ch)
     return db;
 }
 
+static int effective_master_locked(void)
+{
+    return (g_cfg.master > g_pause_master_cap) ? g_pause_master_cap : g_cfg.master;
+}
+
 static void recompute_gains_locked(void)
 {
-    LONG music_q16 = compute_music_q16(g_cfg.master, g_cfg.music);
+    int eff_master = effective_master_locked();
+    LONG music_q16 = compute_music_q16(eff_master, g_cfg.music);
     InterlockedExchange(&g_music_gain_q16, music_q16);
-    g_sfx_db = compute_ds_db(g_cfg.master, g_cfg.effects);
-    g_video_db = compute_ds_db(g_cfg.master, g_cfg.video);
+    InterlockedExchange(&g_music_db, compute_ds_db(eff_master, g_cfg.music));
+    g_sfx_db = compute_ds_db(eff_master, g_cfg.effects);
+    g_video_db = compute_ds_db(eff_master, g_cfg.video);
 }
 
 static void ensure_config_loaded(void)
@@ -108,10 +118,11 @@ static void ensure_config_loaded(void)
 
     EnterCriticalSection(&g_audio_cs);
     if (!g_cfg_loaded) {
-        g_cfg.master  = normalize_pct((int)GetPrivateProfileIntA("Audio", "Master",  100, g_ini_path));
-        g_cfg.music   = normalize_pct((int)GetPrivateProfileIntA("Audio", "Music",   100, g_ini_path));
-        g_cfg.effects = normalize_pct((int)GetPrivateProfileIntA("Audio", "Effects", 100, g_ini_path));
-        g_cfg.video   = normalize_pct((int)GetPrivateProfileIntA("Audio", "Video",   100, g_ini_path));
+        g_cfg.master    = normalize_pct((int)GetPrivateProfileIntA("Audio", "Master",      100, g_ini_path));
+        g_cfg.pause_max = normalize_pct((int)GetPrivateProfileIntA("Audio", "MasterPause",  20, g_ini_path));
+        g_cfg.music     = normalize_pct((int)GetPrivateProfileIntA("Audio", "Music",       100, g_ini_path));
+        g_cfg.effects   = normalize_pct((int)GetPrivateProfileIntA("Audio", "Effects",     100, g_ini_path));
+        g_cfg.video     = normalize_pct((int)GetPrivateProfileIntA("Audio", "Video",       100, g_ini_path));
         recompute_gains_locked();
         g_cfg_loaded = TRUE;
     }
@@ -438,12 +449,17 @@ static HRESULT STDMETHODCALLTYPE wds_CreateSoundBuffer(IDirectSound *This, LPCDS
         return self->real->lpVtbl->CreateSoundBuffer(self->real, pcDSBufferDesc, ppDSBuffer, pUnkOuter);
 
     ensure_config_loaded();
-    desc_copy.dwFlags |= DSBCAPS_CTRLVOLUME;
+    DWORD orig_flags = desc_copy.dwFlags;
+    desc_copy.dwFlags = (orig_flags & ~DSBCAPS_STICKYFOCUS) | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS;
 
     IDirectSoundBuffer *real_buf = NULL;
     HRESULT hr = self->real->lpVtbl->CreateSoundBuffer(self->real, &desc_copy, &real_buf, pUnkOuter);
-    if (FAILED(hr) || !real_buf)
-        return hr;
+    if (FAILED(hr) || !real_buf) {
+        desc_copy.dwFlags = orig_flags | DSBCAPS_CTRLVOLUME;
+        hr = self->real->lpVtbl->CreateSoundBuffer(self->real, &desc_copy, &real_buf, pUnkOuter);
+        if (FAILED(hr) || !real_buf)
+            return hr;
+    }
 
     int role = AUDIO_ROLE_SFX;
     if (g_role_tls != TLS_OUT_OF_INDEXES && TlsGetValue(g_role_tls) != NULL)
@@ -533,8 +549,23 @@ static const IDirectSoundVtbl g_wrapped_ds_vtbl = {
 
 /* --- Перехват DirectSoundCreate по IAT --- */
 
-static HRESULT WINAPI hook_DirectSoundCreate(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
+static HRESULT WINAPI hook_DirectSoundCreate(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter);
+
+void audio_engine_set_real_direct_sound_create(HRESULT (WINAPI *real_fn)(LPCGUID, LPDIRECTSOUND *, LPUNKNOWN))
 {
+    if (real_fn && real_fn != hook_DirectSoundCreate && real_fn != audio_engine_direct_sound_create)
+        real_DirectSoundCreate = real_fn;
+}
+
+HRESULT WINAPI audio_engine_direct_sound_create(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
+{
+    if (!real_DirectSoundCreate) {
+        HMODULE ds = GetModuleHandleA("DSOUND.dll");
+        if (!ds)
+            ds = LoadLibraryA("DSOUND.dll");
+        if (ds)
+            real_DirectSoundCreate = (FnDirectSoundCreate)GetProcAddress(ds, "DirectSoundCreate");
+    }
     if (!real_DirectSoundCreate)
         return DSERR_GENERIC;
     if (!ppDS)
@@ -560,6 +591,11 @@ static HRESULT WINAPI hook_DirectSoundCreate(LPCGUID pcGuidDevice, LPDIRECTSOUND
     wds->real = real_ds;
     *ppDS = (IDirectSound *)wds;
     return DS_OK;
+}
+
+static HRESULT WINAPI hook_DirectSoundCreate(LPCGUID pcGuidDevice, LPDIRECTSOUND *ppDS, LPUNKNOWN pUnkOuter)
+{
+    return audio_engine_direct_sound_create(pcGuidDevice, ppDS, pUnkOuter);
 }
 
 static void patch_dsound_iat(HMODULE mod)
@@ -648,11 +684,22 @@ LONG audio_engine_get_music_gain_q16(void)
     return InterlockedCompareExchange(&g_music_gain_q16, 0, 0);
 }
 
-void WINAPI ParkanAudioGetConfig(int *master, int *music, int *effects, int *video)
+LONG audio_engine_get_music_volume_db(void)
 {
     ensure_config_loaded();
-    if (!g_cs_init)
+    return InterlockedCompareExchange(&g_music_db, 0, 0);
+}
+
+void audio_engine_get_config(int *master, int *music, int *effects, int *video)
+{
+    ensure_config_loaded();
+    if (!g_cs_init) {
+        if (master)  *master  = 100;
+        if (music)   *music   = 100;
+        if (effects) *effects = 100;
+        if (video)   *video   = 100;
         return;
+    }
 
     EnterCriticalSection(&g_audio_cs);
     if (master)  *master  = g_cfg.master;
@@ -662,21 +709,8 @@ void WINAPI ParkanAudioGetConfig(int *master, int *music, int *effects, int *vid
     LeaveCriticalSection(&g_audio_cs);
 }
 
-void WINAPI ParkanAudioSetConfig(int master, int music, int effects, int video)
+static void apply_dsb_volumes_locked(void)
 {
-    ensure_config_loaded();
-    if (!g_cs_init)
-        return;
-
-    AudioConfig next;
-    next.master  = normalize_pct(master);
-    next.music   = normalize_pct(music);
-    next.effects = normalize_pct(effects);
-    next.video   = normalize_pct(video);
-
-    EnterCriticalSection(&g_audio_cs);
-    g_cfg = next;
-    g_cfg_loaded = TRUE;
     g_vol_gen++;
     recompute_gains_locked();
 
@@ -686,6 +720,24 @@ void WINAPI ParkanAudioSetConfig(int master, int music, int effects, int video)
             b->real->lpVtbl->SetVolume(b->real, combine_db_locked(b->game_vol, b->role));
         }
     }
+}
+
+void audio_engine_set_config(int master, int music, int effects, int video)
+{
+    ensure_config_loaded();
+    if (!g_cs_init)
+        return;
+
+    AudioConfig next;
+    EnterCriticalSection(&g_audio_cs);
+    next.master    = normalize_pct(master);
+    next.pause_max = g_cfg.pause_max;
+    next.music     = normalize_pct(music);
+    next.effects   = normalize_pct(effects);
+    next.video     = normalize_pct(video);
+    g_cfg = next;
+    g_cfg_loaded = TRUE;
+    apply_dsb_volumes_locked();
     LeaveCriticalSection(&g_audio_cs);
 
     char buf[16];
@@ -699,13 +751,72 @@ void WINAPI ParkanAudioSetConfig(int master, int music, int effects, int video)
     WritePrivateProfileStringA("Audio", "Video", buf, g_ini_path);
 }
 
-void WINAPI ParkanAudioSetCreateRole(int role)
+int audio_engine_get_pause_max(void)
+{
+    ensure_config_loaded();
+    if (!g_cs_init)
+        return 20;
+
+    EnterCriticalSection(&g_audio_cs);
+    int v = g_cfg.pause_max;
+    LeaveCriticalSection(&g_audio_cs);
+    return v;
+}
+
+void audio_engine_set_pause_max(int max_master_pct)
+{
+    ensure_config_loaded();
+    if (!g_cs_init)
+        return;
+
+    int v = normalize_pct(max_master_pct);
+    EnterCriticalSection(&g_audio_cs);
+    g_cfg.pause_max = v;
+    g_cfg_loaded = TRUE;
+    LeaveCriticalSection(&g_audio_cs);
+
+    char buf[16];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", v);
+    WritePrivateProfileStringA("Audio", "MasterPause", buf, g_ini_path);
+}
+
+void audio_engine_set_pause_cap(int max_master_pct)
+{
+    ensure_config_loaded();
+    if (!g_cs_init)
+        return;
+
+    int cap = max_master_pct;
+    if (cap < 0) cap = 0;
+    if (cap > 100) cap = 100;
+
+    EnterCriticalSection(&g_audio_cs);
+    if (g_pause_master_cap != cap) {
+        g_pause_master_cap = cap;
+        apply_dsb_volumes_locked();
+    }
+    LeaveCriticalSection(&g_audio_cs);
+}
+
+int audio_engine_get_effective_master(void)
+{
+    ensure_config_loaded();
+    if (!g_cs_init)
+        return 100;
+
+    EnterCriticalSection(&g_audio_cs);
+    int eff = effective_master_locked();
+    LeaveCriticalSection(&g_audio_cs);
+    return eff;
+}
+
+void audio_engine_set_create_role(int role)
 {
     if (g_role_tls != TLS_OUT_OF_INDEXES)
         TlsSetValue(g_role_tls, (LPVOID)(INT_PTR)(role == AUDIO_ROLE_VIDEO ? 1 : 0));
 }
 
-LONG WINAPI ParkanAudioGetVideoVolumeDb(void)
+LONG audio_engine_get_video_volume_db(void)
 {
     ensure_config_loaded();
     if (!g_cs_init)

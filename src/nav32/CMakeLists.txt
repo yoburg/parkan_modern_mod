@@ -2,6 +2,7 @@ add_library(nav32 SHARED
     nav32.c
     iv32.c
     rle8.c
+    ../winmm_proxy/heap_unify.c
     nav32.def
 )
 

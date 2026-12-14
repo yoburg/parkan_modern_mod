@@ -195,5 +195,9 @@ EXPORTS
     wod32Message=fwd_192 @194
     ParkanAudioGetConfig
     ParkanAudioSetConfig
+    ParkanAudioGetPauseMax
+    ParkanAudioSetPauseMax
+    ParkanAudioSetPauseCap
+    ParkanAudioGetEffectiveMaster
     ParkanAudioSetCreateRole
     ParkanAudioGetVideoVolumeDb

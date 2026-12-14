@@ -18,11 +18,20 @@ typedef enum {
     VIDEO_MODE_COUNT = 3
 } VideoMode;
 
+typedef enum {
+    VIDEO_RENDERER_SOFTWARE = 0,
+    VIDEO_RENDERER_D3D9 = 1,
+    VIDEO_RENDERER_COUNT = 2
+} VideoRenderer;
+
 typedef struct {
     DWORD width;
     DWORD height;
     int   aspect;
     int   mode;
+    int   renderer;
+    int   ssaa;    /* 1, 2, 3, 4 (активно только для D3D9) */
+    int   fps_cap; /* 0 = как скорость игры, либо 60, 90, 120, 144, 240 */
 } VideoConfig;
 
 typedef struct {
@@ -42,8 +51,18 @@ void video_config_shutdown(void);
 int  video_config_get_res_count(void);
 const VideoResolution *video_config_get_res(int idx);
 int  video_config_find_res_index(DWORD w, DWORD h);
+BOOL video_config_is_aspect_allowed(int renderer, int aspect);
+void video_config_clamp_aspect(VideoConfig *cfg);
+
+int  video_config_get_fps_option_count(void);
+int  video_config_get_fps_option(int idx);
+int  video_config_find_fps_index(int fps_cap);
+int  video_config_get_effective_fps(const VideoConfig *cfg);
 
 void video_config_get_viewport(HWND hwnd, RECT *out_vp);
 BOOL WINAPI ParkanGetViewportRect(HWND hwnd, RECT *out_vp);
+void video_config_apply_ssaa_size(int ssaa, int base_w, int base_h,
+                                  int max_w, int max_h,
+                                  int *out_w, int *out_h);
 
 #endif /* PARKAN_VIDEO_CONFIG_H */

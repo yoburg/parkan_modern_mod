@@ -15,13 +15,26 @@
 #include <string.h>
 #include "video_config.h"
 #include "difficulty.h"
+#include "controls_config.h"
+#include "autosave.h"
+#include "energy_wheel.h"
 #include "ngi_fade_fix.h"
+#include "ngi_d3d9.h"
+#include "frame_interp.h"
+#include "cockpit_16x9.h"
+#include "walk3d_16x9.h"
+#include "walk3d_hires.h"
+#include "space_hires.h"
+#include "winmm_fallback.h"
+#include "game_ver.h"
+#include "compat_fix.h"
 
 extern void cursor_fix_attach(HWND hwnd, DWORD width, DWORD height);
 extern void cursor_fix_on_present(void);
 extern void crash_diag_init(void);
 extern void settings_menu_install_hook(void);
 extern void settings_menu_patch_fonts(void);
+extern BOOL settings_menu_is_active(void);
 
 typedef struct FakeDDState FakeDDState;
 typedef struct FakeSurface FakeSurface;
@@ -70,6 +83,25 @@ struct FakeClipper {
 };
 
 static FakeDDState *g_active_dd = NULL;
+static BOOL         g_defer_present = FALSE;
+static BOOL         g_in_credits = FALSE;
+
+void ddraw_emu_set_defer_present(BOOL defer)
+{
+    g_defer_present = defer;
+}
+
+BOOL ddraw_emu_get_defer_present(void)
+{
+    return g_defer_present;
+}
+
+void ddraw_emu_set_in_credits(BOOL active)
+{
+    g_in_credits = active ? TRUE : FALSE;
+    if (g_in_credits)
+        frame_interp_invalidate();
+}
 
 static BOOL   g_walk3d_overlay_active = FALSE;
 static RECT   g_walk3d_overlay_rc = { 0, 0, 0, 0 };
@@ -80,6 +112,7 @@ static DWORD  g_walk3d_bg_w = 0;
 static DWORD  g_walk3d_bg_h = 0;
 static DWORD  g_walk3d_bg_pitch = 0;
 static DWORD  g_walk3d_bg_bpp = 0;
+static int    g_walk3d_bg_shift = 0;
 
 struct FakeSurface {
     const IDirectDrawSurface3Vtbl *lpVtbl; /* префикс совместим с IDirectDrawSurface/2/3 */
@@ -151,6 +184,8 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
             for (int i = 0; i < 256; ++i)
                 pal[i] = 0xFF000000u | ((DWORD)i << 16) | ((DWORD)i << 8) | (DWORD)i;
         }
+        if (s->is_primary)
+            ngi_d3d9_set_palette_bgra(pal);
         for (DWORD y = 0; y < h; ++y) {
             const BYTE *row = src + y * pitch;
             DWORD *out = dst + y * w;
@@ -182,21 +217,26 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
             memcpy(dst + y * w, src + y * pitch, w * 4);
     }
 
-    if (s->is_primary && g_walk3d_overlay_active && g_walk3d_bg_bgra &&
+    if (!g_in_credits && s->is_primary && g_walk3d_overlay_active && g_walk3d_bg_bgra &&
         w == g_walk3d_bg_w && h == g_walk3d_bg_h) {
+        int xoff = walk3d_16x9_get_xoff();
         RECT rc = g_walk3d_overlay_rc;
+        rc.left  += xoff;
+        rc.right += xoff;
+        int shift = g_walk3d_bg_shift;
         for (DWORD y = 0; y < h; ++y) {
             DWORD *out = dst + y * w;
             const DWORD *bg = g_walk3d_bg_bgra + y * w;
             BOOL y_in = ((int)y >= rc.top && (int)y < rc.bottom);
             BOOL y_dim = (g_walk3d_dim_save_btn && y >= 138 && y <= 155);
-            if (!y_in) {
+            if (!y_in && shift == 0) {
                 memcpy(out, bg, (size_t)w * sizeof(DWORD));
             } else {
                 for (DWORD x = 0; x < w; ++x) {
-                    if ((int)x < rc.left || (int)x >= rc.right) {
-                        out[x] = bg[x];
-                    } else if (y_dim && x >= 205 && x <= 434) {
+                    if (!y_in || (int)x < rc.left || (int)x >= rc.right) {
+                        int sx = (int)x - shift;
+                        out[x] = (sx >= 0 && (DWORD)sx < w) ? bg[sx] : 0xFF000000u;
+                    } else if (y_dim && (int)x >= 205 + xoff && (int)x <= 434 + xoff) {
                         DWORD c = out[x];
                         out[x] = ((c & 0x00FEFEFEu) >> 1) | 0xFF000000u;
                     }
@@ -206,8 +246,91 @@ static void convert_surface_to_bgra(FakeSurface *s, DWORD *dst)
     }
 }
 
+static BOOL ensure_conv_buf_locked(FakeDDState *st, DWORD w, DWORD h)
+{
+    DWORD need = w * h;
+    if (st->conv_cap < need) {
+        DWORD *nb = (DWORD *)HeapReAlloc(GetProcessHeap(), 0, st->conv_buf, need * 4);
+        if (!nb && !st->conv_buf)
+            nb = (DWORD *)HeapAlloc(GetProcessHeap(), 0, need * 4);
+        if (nb) {
+            st->conv_buf = nb;
+            st->conv_cap = need;
+        }
+    }
+    return (st->conv_buf != NULL && st->conv_cap >= need);
+}
+
+static void blit_bgra_to_hwnd(HWND hwnd, const DWORD *bgra,
+                              DWORD buf_w, DWORD buf_h,
+                              DWORD pres_w, DWORD pres_h)
+{
+    RECT vp;
+    video_config_get_viewport(hwnd, &vp);
+    if (ngi_d3d9_present_bgra(hwnd, bgra, buf_w, pres_w, pres_h, &vp))
+        return;
+
+    HDC hdc = GetDC(hwnd);
+    if (!hdc)
+        return;
+
+    RECT cr = { 0, 0, (LONG)buf_w, (LONG)buf_h };
+    GetClientRect(hwnd, &cr);
+    int vp_x = vp.left;
+    int vp_y = vp.top;
+    int vp_w = vp.right - vp.left;
+    int vp_h = vp.bottom - vp.top;
+    if (vp_w <= 0) vp_w = (int)pres_w;
+    if (vp_h <= 0) vp_h = (int)pres_h;
+
+    if (vp_x > 0)
+        PatBlt(hdc, 0, 0, vp_x, cr.bottom, BLACKNESS);
+    if (vp.right < cr.right)
+        PatBlt(hdc, vp.right, 0, cr.right - vp.right, cr.bottom, BLACKNESS);
+    if (vp_y > 0)
+        PatBlt(hdc, vp_x, 0, vp_w, vp_y, BLACKNESS);
+    if (vp.bottom < cr.bottom)
+        PatBlt(hdc, vp_x, vp.bottom, vp_w, cr.bottom - vp.bottom, BLACKNESS);
+
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = (LONG)buf_w;
+    bmi.bmiHeader.biHeight = -(LONG)buf_h; /* сверху вниз */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    if (vp_w == (int)pres_w && vp_h == (int)pres_h && buf_w == pres_w) {
+        SetDIBitsToDevice(hdc, vp_x, vp_y, pres_w, pres_h, 0, 0, 0, pres_h, bgra, &bmi, DIB_RGB_COLORS);
+    } else {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        StretchDIBits(hdc, vp_x, vp_y, vp_w, vp_h, 0, 0, (int)pres_w, (int)pres_h,
+                      bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    }
+    GdiFlush();
+    ReleaseDC(hwnd, hdc);
+}
+
+static DWORD get_active_pres_w(DWORD buf_w, DWORD buf_h)
+{
+    if (buf_w != WIDE_MAX_W || buf_h != COCKPIT_16X9_H)
+        return buf_w;
+    if (g_in_credits)
+        return 640u;
+    if (walk3d_16x9_is_wide_surface())
+        return (DWORD)walk3d_16x9_get_surface_w();
+    if (cockpit_16x9_is_non_cockpit())
+        return 640u;
+    if (cockpit_16x9_is_wide_surface())
+        return (DWORD)cockpit_16x9_get_surface_w();
+    return 640u;
+}
+
 static void present_surface(FakeSurface *s)
 {
+    if (g_defer_present)
+        return;
+
     cursor_fix_on_present();
     settings_menu_patch_fonts();
 
@@ -215,7 +338,7 @@ static void present_surface(FakeSurface *s)
         return;
     FakeDDState *st = s->st;
     HWND hwnd = (s->clipper && s->clipper->hwnd) ? s->clipper->hwnd : st->hwnd;
-    if (!hwnd || !IsWindow(hwnd))
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd))
         return;
 
     DWORD w = s->desc.dwWidth;
@@ -224,58 +347,43 @@ static void present_surface(FakeSurface *s)
         return;
 
     EnterCriticalSection(&st->cs);
-    if (st->conv_cap < w * h) {
-        DWORD *nb = (DWORD *)HeapReAlloc(GetProcessHeap(), 0, st->conv_buf, w * h * 4);
-        if (!nb && !st->conv_buf)
-            nb = (DWORD *)HeapAlloc(GetProcessHeap(), 0, w * h * 4);
-        if (nb) {
-            st->conv_buf = nb;
-            st->conv_cap = w * h;
-        }
-    }
-    if (st->conv_buf) {
+    if (ensure_conv_buf_locked(st, w, h)) {
+        cockpit_16x9_sync_layout();
         convert_surface_to_bgra(s, st->conv_buf);
-        HDC hdc = GetDC(hwnd);
-        if (hdc) {
-            RECT cr = { 0, 0, (LONG)w, (LONG)h };
-            GetClientRect(hwnd, &cr);
-            RECT vp;
-            video_config_get_viewport(hwnd, &vp);
-            int vp_x = vp.left;
-            int vp_y = vp.top;
-            int vp_w = vp.right - vp.left;
-            int vp_h = vp.bottom - vp.top;
-            if (vp_w <= 0) vp_w = (int)w;
-            if (vp_h <= 0) vp_h = (int)h;
 
-            if (vp_x > 0)
-                PatBlt(hdc, 0, 0, vp_x, cr.bottom, BLACKNESS);
-            if (vp.right < cr.right)
-                PatBlt(hdc, vp.right, 0, cr.right - vp.right, cr.bottom, BLACKNESS);
-            if (vp_y > 0)
-                PatBlt(hdc, vp_x, 0, vp_w, vp_y, BLACKNESS);
-            if (vp.bottom < cr.bottom)
-                PatBlt(hdc, vp_x, vp.bottom, vp_w, cr.bottom - vp.bottom, BLACKNESS);
+        DWORD pres_w = get_active_pres_w(w, h);
+        DWORD pres_h = h;
+        if (pres_w > 640u && cockpit_16x9_should_draw_wings())
+            cockpit_16x9_draw_wings(st->conv_buf, w);
 
-            BITMAPINFO bmi = {0};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = (LONG)w;
-            bmi.bmiHeader.biHeight = -(LONG)h; /* сверху вниз */
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
+        if (s->is_primary && !settings_menu_is_active())
+            energy_wheel_render(st->conv_buf, w, h, hwnd);
 
-            if (vp_w == (int)w && vp_h == (int)h) {
-                SetDIBitsToDevice(hdc, vp_x, vp_y, w, h, 0, 0, 0, h, st->conv_buf, &bmi, DIB_RGB_COLORS);
-            } else {
-                SetStretchBltMode(hdc, COLORONCOLOR);
-                StretchDIBits(hdc, vp_x, vp_y, vp_w, vp_h, 0, 0, (int)w, (int)h,
-                              st->conv_buf, &bmi, DIB_RGB_COLORS, SRCCOPY);
-            }
-            ReleaseDC(hwnd, hdc);
+        RECT vp;
+        video_config_get_viewport(hwnd, &vp);
+        DWORD vp_w = (vp.right > vp.left) ? (DWORD)(vp.right - vp.left) : pres_w;
+        DWORD vp_h = (vp.bottom > vp.top) ? (DWORD)(vp.bottom - vp.top) : pres_h;
+
+        DWORD *hi_bgra = NULL;
+        DWORD hi_w = 0, hi_h = 0;
+        if (!g_in_credits && space_hires_present_d3d9(hwnd, st->conv_buf, w, pres_w, &vp)) {
+            /* Выведено напрямую через D3D9 GPU */
+        } else if (!g_in_credits && space_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
+            blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
+        } else if (!g_in_credits && walk3d_hires_present_d3d9(hwnd, st->conv_buf, w, pres_w, &vp)) {
+            /* Выведено напрямую через D3D9 GPU */
+        } else if (!g_in_credits && walk3d_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
+            blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
+        } else {
+            blit_bgra_to_hwnd(hwnd, st->conv_buf, w, h, pres_w, pres_h);
         }
     }
     LeaveCriticalSection(&st->cs);
+}
+
+HWND ddraw_emu_get_hwnd(void)
+{
+    return g_active_dd ? g_active_dd->hwnd : NULL;
 }
 
 void ddraw_emu_refresh_present(void)
@@ -309,6 +417,7 @@ BOOL ddraw_emu_capture_primary_rect(int x, int y, int w, int h, BYTE *out_buf, s
                row_bytes);
     }
     LeaveCriticalSection(&st->cs);
+    space_hires_mask_push_opaque_rect(x, y, w, h);
     return TRUE;
 }
 
@@ -334,7 +443,162 @@ void ddraw_emu_restore_primary_rect(int x, int y, int w, int h, const BYTE *in_b
                row_bytes);
     }
     LeaveCriticalSection(&st->cs);
+    space_hires_mask_pop_rect(x, y, w, h);
     present_surface(p);
+}
+
+void ddraw_emu_shift_primary_x(int dx)
+{
+    if (!g_active_dd || !g_active_dd->primary || dx == 0)
+        return;
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    DWORD bpp_bytes = p->desc.ddpfPixelFormat.dwRGBBitCount / 8;
+    if (bpp_bytes == 0 || !p->pixels)
+        return;
+
+    DWORD w = p->desc.dwWidth;
+    DWORD h = p->desc.dwHeight;
+    if (w < 640u)
+        return;
+
+    EnterCriticalSection(&st->cs);
+    if (dx > 0) {
+        DWORD udx = (DWORD)dx;
+        DWORD copy_w = (w > udx) ? (w - udx) : 0;
+        for (DWORD y = 0; y < h; ++y) {
+            BYTE *row = p->pixels + (size_t)y * p->pitch;
+            if (copy_w > 0)
+                memmove(row + (size_t)udx * bpp_bytes, row, (size_t)copy_w * bpp_bytes);
+            if (udx > 0)
+                memset(row, 0, (size_t)udx * bpp_bytes);
+            if (udx + copy_w < w)
+                memset(row + (size_t)(udx + copy_w) * bpp_bytes, 0,
+                       (size_t)(w - udx - copy_w) * bpp_bytes);
+        }
+    } else {
+        DWORD adx = (DWORD)(-dx);
+        DWORD copy_w = (w > adx) ? (w - adx) : 0;
+        for (DWORD y = 0; y < h; ++y) {
+            BYTE *row = p->pixels + (size_t)y * p->pitch;
+            if (copy_w > 0)
+                memmove(row, row + (size_t)adx * bpp_bytes, (size_t)copy_w * bpp_bytes);
+            if (copy_w < w)
+                memset(row + (size_t)copy_w * bpp_bytes, 0, (size_t)(w - copy_w) * bpp_bytes);
+        }
+    }
+    LeaveCriticalSection(&st->cs);
+    space_hires_mask_shift_x(dx);
+}
+
+void ddraw_emu_clear_primary_wings(void)
+{
+    if (!g_active_dd || !g_active_dd->primary)
+        return;
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    DWORD bpp_bytes = p->desc.ddpfPixelFormat.dwRGBBitCount / 8;
+    if (bpp_bytes == 0 || !p->pixels ||
+        p->desc.dwWidth < COCKPIT_16X9_W || p->desc.dwHeight != COCKPIT_16X9_H)
+        return;
+
+    int xoff = walk3d_16x9_is_wide_surface() ? walk3d_16x9_get_xoff() : cockpit_16x9_get_xoff();
+    if (xoff <= 0 || (DWORD)(xoff + 640) > p->desc.dwWidth)
+        return;
+
+    size_t left_bytes = (size_t)xoff * bpp_bytes;
+    size_t right_off = (size_t)(xoff + 640) * bpp_bytes;
+    size_t right_bytes = (size_t)(p->desc.dwWidth - (DWORD)(xoff + 640)) * bpp_bytes;
+
+    EnterCriticalSection(&st->cs);
+    for (DWORD y = 0; y < p->desc.dwHeight; ++y) {
+        BYTE *row = p->pixels + (size_t)y * p->pitch;
+        memset(row, 0, left_bytes);
+        memset(row + right_off, 0, right_bytes);
+    }
+    LeaveCriticalSection(&st->cs);
+}
+
+void ddraw_emu_clear_primary_rect(int x, int y, int w, int h)
+{
+    if (!g_active_dd || !g_active_dd->primary || w <= 0 || h <= 0)
+        return;
+    FakeDDState *st = g_active_dd;
+    FakeSurface *p = st->primary;
+    DWORD bpp_bytes = p->desc.ddpfPixelFormat.dwRGBBitCount / 8;
+    if (bpp_bytes == 0 || !p->pixels)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x >= (int)p->desc.dwWidth || y >= (int)p->desc.dwHeight || w <= 0 || h <= 0)
+        return;
+    if (x + w > (int)p->desc.dwWidth)  w = (int)p->desc.dwWidth - x;
+    if (y + h > (int)p->desc.dwHeight) h = (int)p->desc.dwHeight - y;
+
+    size_t row_bytes = (size_t)w * bpp_bytes;
+    EnterCriticalSection(&st->cs);
+    for (int row = 0; row < h; ++row) {
+        memset(p->pixels + (size_t)(y + row) * p->pitch + (size_t)x * bpp_bytes,
+               0, row_bytes);
+    }
+    LeaveCriticalSection(&st->cs);
+}
+
+BOOL WINAPI ParkanPresentNavFrame(HWND hwnd, const DWORD *bgra,
+                                  int src_w, int src_h, int x, int y)
+{
+    if (!bgra || x != 0 || y != 62 || src_w != 640 || src_h != 248)
+        return FALSE;
+    if (!g_active_dd || !g_active_dd->primary)
+        return FALSE;
+
+    FakeDDState *st = g_active_dd;
+    FakeSurface *s = st->primary;
+    space_hires_invalidate_frame();
+    cockpit_16x9_sync_layout();
+    if (!cockpit_16x9_should_draw_wings())
+        return FALSE;
+
+    int pres_w = cockpit_16x9_get_surface_w();
+    int xoff = cockpit_16x9_get_xoff();
+    if (pres_w <= 640 || !s->pixels || s->desc.dwWidth < (DWORD)pres_w || s->desc.dwHeight != COCKPIT_16X9_H)
+        return FALSE;
+
+    HWND target_hwnd = (hwnd && IsWindow(hwnd))
+        ? hwnd
+        : ((s->clipper && s->clipper->hwnd) ? s->clipper->hwnd : st->hwnd);
+    if (!target_hwnd || !IsWindow(target_hwnd))
+        return FALSE;
+
+    BOOL ok = FALSE;
+    DWORD buf_w = s->desc.dwWidth;
+    EnterCriticalSection(&st->cs);
+    if (s->pixels && s->desc.dwWidth == buf_w && s->desc.dwHeight == COCKPIT_16X9_H &&
+        ensure_conv_buf_locked(st, buf_w, COCKPIT_16X9_H)) {
+        convert_surface_to_bgra(s, st->conv_buf);
+
+        for (int ry = 0; ry < COCKPIT_16X9_H; ++ry) {
+            DWORD *row = st->conv_buf + (size_t)ry * buf_w;
+            for (int lx = 0; lx < xoff; ++lx)
+                row[lx] = 0xFF000000u;
+            for (int rx = xoff + 640; rx < pres_w; ++rx)
+                row[rx] = 0xFF000000u;
+        }
+
+        for (int vy = 0; vy < src_h; ++vy) {
+            memcpy(st->conv_buf + (size_t)(y + vy) * buf_w + xoff,
+                   bgra + (size_t)vy * (size_t)src_w,
+                   (size_t)src_w * sizeof(DWORD));
+        }
+
+        cockpit_16x9_draw_wings(st->conv_buf, buf_w);
+        blit_bgra_to_hwnd(target_hwnd, st->conv_buf,
+                          buf_w, COCKPIT_16X9_H,
+                          (DWORD)pres_w, COCKPIT_16X9_H);
+        ok = TRUE;
+    }
+    LeaveCriticalSection(&st->cs);
+    return ok;
 }
 
 static void walk3d_free_bg_buffers_locked(void)
@@ -354,6 +618,21 @@ static void walk3d_free_bg_buffers_locked(void)
     g_walk3d_bg_h = 0;
     g_walk3d_bg_pitch = 0;
     g_walk3d_bg_bpp = 0;
+    g_walk3d_bg_shift = 0;
+}
+
+void ddraw_emu_shift_walk3d_overlay_bg_x(int dx)
+{
+    if (dx != 0)
+        walk3d_hires_invalidate_frame();
+    if (!g_active_dd) {
+        g_walk3d_bg_shift += dx;
+        return;
+    }
+    FakeDDState *st = g_active_dd;
+    EnterCriticalSection(&st->cs);
+    g_walk3d_bg_shift += dx;
+    LeaveCriticalSection(&st->cs);
 }
 
 BOOL ddraw_emu_begin_walk3d_menu_overlay(void)
@@ -391,6 +670,8 @@ BOOL ddraw_emu_begin_walk3d_menu_overlay(void)
     convert_surface_to_bgra(p, bgra);
     memcpy(raw, p->pixels, raw_sz);
 
+    walk3d_hires_begin_pause_overlay();
+
     g_walk3d_bg_bgra  = bgra;
     g_walk3d_bg_raw   = raw;
     g_walk3d_bg_w     = w;
@@ -407,6 +688,7 @@ BOOL ddraw_emu_begin_walk3d_menu_overlay(void)
 
 void ddraw_emu_set_walk3d_overlay_rect(int x0, int y0, int x1, int y1)
 {
+    walk3d_hires_set_pause_rect(x0, y0, x1, y1);
     if (!g_active_dd) {
         SetRect(&g_walk3d_overlay_rc, x0, y0, x1, y1);
         return;
@@ -445,10 +727,12 @@ void ddraw_emu_end_walk3d_menu_overlay(BOOL restore_raw_and_present)
         }
         walk3d_free_bg_buffers_locked();
         LeaveCriticalSection(&st->cs);
+        walk3d_hires_end_pause_overlay();
         if (restore_raw_and_present && p)
             present_surface(p);
     } else {
         walk3d_free_bg_buffers_locked();
+        walk3d_hires_end_pause_overlay();
     }
 }
 
@@ -549,8 +833,12 @@ static void clipper_calc_screen_rc(FakeClipper *c, RECT *out, DWORD *nrects)
     SetRectEmpty(out);
     *nrects = 0;
     if (c->hwnd && IsWindow(c->hwnd) && !IsIconic(c->hwnd)) {
-        DWORD gw = (c->st && c->st->width)  ? c->st->width  : 640;
-        DWORD gh = (c->st && c->st->height) ? c->st->height : 480;
+        DWORD gw = (c->st && c->st->primary && c->st->primary->desc.dwWidth)
+                       ? c->st->primary->desc.dwWidth
+                       : ((c->st && c->st->width) ? c->st->width : 640);
+        DWORD gh = (c->st && c->st->primary && c->st->primary->desc.dwHeight)
+                       ? c->st->primary->desc.dwHeight
+                       : ((c->st && c->st->height) ? c->st->height : 480);
         POINT tl = { 0, 0 };
         ClientToScreen(c->hwnd, &tl);
         out->left   = tl.x;
@@ -1236,6 +1524,8 @@ static HRESULT WINAPI dd_CreateSurface(IDirectDraw *This, LPDDSURFACEDESC desc,
     if (w == 0) w = 640;
     if (h == 0) h = 480;
     if (bpp == 0) bpp = 16;
+    if (is_primary && w == 640 && h == 480)
+        w = WIDE_MAX_W;
 
     FakeSurface *surf = create_surface_obj(st, w, h, bpp, desc->ddsCaps.dwCaps, is_primary);
     if (!surf) return DDERR_OUTOFMEMORY;
@@ -1455,11 +1745,19 @@ HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pU
     (void)lpGUID;
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!lplpDD) return DDERR_INVALIDPARAMS;
+    winmm_fallback_ensure();
+    winmm_fallback_post_loader_init();
+    game_ver_init();
+    compat_fix_check_and_prompt();
     crash_diag_init();
     ngi_fade_fix_init();
     video_config_init();
     settings_menu_install_hook();
+    autosave_install_hooks();
     difficulty_init();
+    controls_config_init();
+    energy_wheel_init();
+    cockpit_16x9_init();
 
     FakeDDState *st = (FakeDDState *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDDState));
     FakeDD1 *dd1 = (FakeDD1 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeDD1));
@@ -1491,12 +1789,19 @@ HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA lpCallback, LPVOID lpConte
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
 {
-    (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH)
+    if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
-    else if (reason == DLL_PROCESS_DETACH) {
+        if (GetEnvironmentVariableW(L"PARKAN_RESTART_PID", NULL, 0) == 0)
+            winmm_fallback_ensure();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (reserved == NULL) {
+            frame_interp_shutdown();
+            ngi_d3d9_shutdown();
+        }
         difficulty_shutdown();
         video_config_shutdown();
+        if (reserved == NULL)
+            winmm_fallback_shutdown();
     }
     return TRUE;
 }

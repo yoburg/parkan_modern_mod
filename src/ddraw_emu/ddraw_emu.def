@@ -3,7 +3,26 @@ EXPORTS
     DirectDrawCreate
     DirectDrawEnumerateA
     ParkanGetViewportRect
+    ParkanPresentNavFrame
     ParkanDifficultyGetConfig
     ParkanDifficultySetConfig
+    ParkanDifficultyGetPirateCount
+    ParkanDifficultySetPirateCount
     ParkanDifficultyGetResourceDrop
     ParkanDifficultySetResourceDrop
+    ParkanDifficultyGetMissionReward
+    ParkanDifficultySetMissionReward
+    ParkanEnsureWinmmFallbackWithOrig
+    ParkanFallbackMciSendCommandA
+    ParkanFallbackMciGetErrorStringA
+    ParkanFallbackDirectSoundCreate
+    ParkanAudioGetConfig
+    ParkanAudioSetConfig
+    ParkanAudioGetPauseMax
+    ParkanAudioSetPauseMax
+    ParkanAudioSetPauseCap
+    ParkanAudioGetEffectiveMaster
+    ParkanAudioSetCreateRole
+    ParkanAudioGetVideoVolumeDb
+    ParkanDeferredRestartW
+    ParkanFixCompatAndRestartW
