@@ -10,9 +10,12 @@
 
 #include "ngi_d3d9.h"
 #include "ngi_d3d9_shaders.h"
+#include "energy_wheel.h"
+#include "video_config.h"
 #include "game_ver.h"
 
 extern void frame_interp_invalidate(void);
+extern BOOL settings_menu_is_active(void);
 
 typedef HRESULT (WINAPI *PFN_Direct3DCreate9Ex)(UINT SDKVersion, IDirect3D9Ex **ppDD);
 typedef IDirect3D9 * (WINAPI *PFN_Direct3DCreate9)(UINT SDKVersion);
@@ -25,6 +28,7 @@ typedef struct QuadVertex {
 /* ---------------- Кэши GPU-ресурсов ---------------- */
 
 #define TEX_CACHE_CAP    1024u
+#define TEX_TOMBSTONE    ((const void *)(uintptr_t)1)
 #define FADE_CACHE_CAP   256u
 #define VBUF_CAP_VERTS   65536u
 #define MAX_ALPHA_CMDS   2048u
@@ -119,6 +123,7 @@ static IDirect3DVertexDeclaration9 *g_quad_vdecl = NULL;
 static IDirect3DVertexDeclaration9 *g_3d_vdecl = NULL;
 static IDirect3DVertexShader9      *g_vs_quad = NULL;
 static IDirect3DPixelShader9       *g_ps_quad_opaque = NULL;
+static IDirect3DPixelShader9       *g_ps_quad_opaque_gamma = NULL;
 static IDirect3DPixelShader9       *g_ps_quad_alpha = NULL;
 static IDirect3DVertexShader9      *g_vs_world3d = NULL;
 static IDirect3DPixelShader9       *g_ps_pal_lit = NULL;
@@ -134,6 +139,8 @@ static IDirect3DTexture9  *g_upload_tex = NULL;
 static DWORD               g_upload_w = 0;
 static DWORD               g_upload_h = 0;
 static D3DFORMAT           g_upload_fmt = D3DFMT_UNKNOWN;
+static IDirect3DTexture9  *g_wheel_tex[9];
+static DWORD               g_wheel_tex_dim = 0;
 
 static IDirect3DTexture9  *g_pal_tex = NULL;
 static DWORD               g_pal_bgra[256];
@@ -146,11 +153,18 @@ static IDirect3DSurface9  *g_rt3d_depth = NULL;
 static DWORD               g_rt3d_w = 0;
 static DWORD               g_rt3d_h = 0;
 
+static IDirect3DTexture9  *g_gamma_rt_tex = NULL;
+static IDirect3DSurface9  *g_gamma_rt_surf = NULL;
+static DWORD               g_gamma_rt_w = 0;
+static DWORD               g_gamma_rt_h = 0;
+static volatile LONG       g_gamma_preview_pct = 0; /* 0 = из VideoConfig, иначе 50..200 */
+
 static IDirect3DVertexBuffer9 *g_vbuf = NULL;
 static DWORD               g_vbuf_cursor = 0;
 
 /* Кэши текстур и Fade-таблиц */
 static TexCacheEntry       g_tex_cache[TEX_CACHE_CAP];
+static DWORD               g_tex_cache_count = 0;
 static FadeCacheEntry      g_fade_cache[FADE_CACHE_CAP];
 static DWORD               g_frame_counter = 1;
 
@@ -222,6 +236,7 @@ static void clear_caches_locked(void)
             IDirect3DTexture9_Release(g_tex_cache[i].d3d_tex);
         memset(&g_tex_cache[i], 0, sizeof(g_tex_cache[i]));
     }
+    g_tex_cache_count = 0;
     for (DWORD i = 0; i < FADE_CACHE_CAP; ++i) {
         if (g_fade_cache[i].d3d_tex)
             IDirect3DTexture9_Release(g_fade_cache[i].d3d_tex);
@@ -239,6 +254,14 @@ static void release_pool_default_locked(void)
     g_upload_h = 0;
     g_upload_fmt = D3DFMT_UNKNOWN;
 
+    for (int i = 0; i < 9; ++i) {
+        if (g_wheel_tex[i]) {
+            IDirect3DTexture9_Release(g_wheel_tex[i]);
+            g_wheel_tex[i] = NULL;
+        }
+    }
+    g_wheel_tex_dim = 0;
+
     if (g_rt3d_surf) {
         IDirect3DSurface9_Release(g_rt3d_surf);
         g_rt3d_surf = NULL;
@@ -253,6 +276,17 @@ static void release_pool_default_locked(void)
     }
     g_rt3d_w = 0;
     g_rt3d_h = 0;
+
+    if (g_gamma_rt_surf) {
+        IDirect3DSurface9_Release(g_gamma_rt_surf);
+        g_gamma_rt_surf = NULL;
+    }
+    if (g_gamma_rt_tex) {
+        IDirect3DTexture9_Release(g_gamma_rt_tex);
+        g_gamma_rt_tex = NULL;
+    }
+    g_gamma_rt_w = 0;
+    g_gamma_rt_h = 0;
 
     if (g_vbuf) {
         IDirect3DVertexBuffer9_Release(g_vbuf);
@@ -291,6 +325,7 @@ static void release_resources_locked(void)
 #undef RELVS
 #define RELPS(x) do { if (x) { IDirect3DPixelShader9_Release(x); (x) = NULL; } } while (0)
     RELPS(g_ps_quad_opaque);
+    RELPS(g_ps_quad_opaque_gamma);
     RELPS(g_ps_quad_alpha);
     RELPS(g_ps_pal_lit);
     RELPS(g_ps_pal_lit_key0);
@@ -409,6 +444,7 @@ static BOOL create_static_objects_locked(void)
     MKVS(g_vs_quad, g_d3d9_vs_quad, 8);
     MKVS(g_vs_world3d, g_d3d9_vs_world3d, 9);
     MKPS(g_ps_quad_opaque, g_d3d9_ps_quad_opaque, 10);
+    MKPS(g_ps_quad_opaque_gamma, g_d3d9_ps_quad_opaque_gamma, 20);
     MKPS(g_ps_quad_alpha, g_d3d9_ps_quad_alpha, 11);
     MKPS(g_ps_pal_lit, g_d3d9_ps_pal_lit, 12);
     MKPS(g_ps_pal_lit_key0, g_d3d9_ps_pal_lit_key0, 13);
@@ -640,6 +676,61 @@ static BOOL ensure_rt3d_locked(DWORD w, DWORD h)
     return TRUE;
 }
 
+static BOOL ensure_gamma_rt_locked(DWORD w, DWORD h)
+{
+    if (w == 0 || h == 0)
+        return FALSE;
+    if (g_gamma_rt_tex && g_gamma_rt_surf && g_gamma_rt_w == w && g_gamma_rt_h == h)
+        return TRUE;
+
+    if (g_gamma_rt_surf) { IDirect3DSurface9_Release(g_gamma_rt_surf); g_gamma_rt_surf = NULL; }
+    if (g_gamma_rt_tex)  { IDirect3DTexture9_Release(g_gamma_rt_tex);  g_gamma_rt_tex = NULL; }
+    g_gamma_rt_w = 0;
+    g_gamma_rt_h = 0;
+
+    if (FAILED(IDirect3DDevice9_CreateTexture(
+            g_dev, w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
+            D3DPOOL_DEFAULT, &g_gamma_rt_tex, NULL)) || !g_gamma_rt_tex)
+        return FALSE;
+
+    if (FAILED(IDirect3DTexture9_GetSurfaceLevel(g_gamma_rt_tex, 0, &g_gamma_rt_surf)) || !g_gamma_rt_surf) {
+        IDirect3DTexture9_Release(g_gamma_rt_tex);
+        g_gamma_rt_tex = NULL;
+        return FALSE;
+    }
+
+    g_gamma_rt_w = w;
+    g_gamma_rt_h = h;
+    return TRUE;
+}
+
+void ngi_d3d9_set_gamma_preview(int gamma_pct)
+{
+    if (gamma_pct >= VIDEO_GAMMA_MIN && gamma_pct <= VIDEO_GAMMA_MAX)
+        InterlockedExchange(&g_gamma_preview_pct, (LONG)gamma_pct);
+    else
+        InterlockedExchange(&g_gamma_preview_pct, 0);
+}
+
+static int get_active_gamma_pct(void)
+{
+    LONG prev = InterlockedCompareExchange(&g_gamma_preview_pct, 0, 0);
+    if (prev >= VIDEO_GAMMA_MIN && prev <= VIDEO_GAMMA_MAX)
+        return (int)prev;
+    VideoConfig cfg;
+    video_config_get(&cfg);
+    return video_config_get_effective_gamma(&cfg);
+}
+
+static void set_gamma_ps_const_locked(int gamma_pct)
+{
+    float gamma = (float)gamma_pct / 100.0f;
+    if (gamma < 0.1f)
+        gamma = 0.1f;
+    float c[4] = { 1.0f / gamma, 0.0f, 0.0f, 0.0f };
+    IDirect3DDevice9_SetPixelShaderConstantF(g_dev, 2, c, 1);
+}
+
 static void sync_palette_locked(void)
 {
     if (!g_pal_tex && g_dev) {
@@ -708,6 +799,28 @@ static void upload_ngb_to_l8(const BYTE *ngb, DWORD w, DWORD h, BYTE key_col, DW
     }
 }
 
+static __inline DWORD fnv1a_mix(DWORD h, DWORD v)
+{
+    return (h ^ v) * 16777619u;
+}
+
+static DWORD sample_bytes_sig(DWORD sig, const BYTE *px, size_t nbytes)
+{
+    if (!px || nbytes == 0)
+        return sig;
+    for (DWORD i = 0; i < 16u; ++i) {
+        size_t off = (nbytes > 1u) ? ((size_t)i * (nbytes - 1u)) / 15u : 0u;
+        if (off + 4u <= nbytes) {
+            DWORD v;
+            memcpy(&v, px + off, sizeof(v));
+            sig = fnv1a_mix(sig, v);
+        } else {
+            sig = fnv1a_mix(sig, (DWORD)px[off]);
+        }
+    }
+    return sig;
+}
+
 static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD raw_dim)
 {
     if (!tex_ptr)
@@ -726,7 +839,12 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
             return NULL;
         w = 256u;
         h = raw_dim;
-        sig = tdw[0] ^ (tdw[raw_dim] * 131u) ^ (tdw[64] * 17u);
+        DWORD total_dw = 64u * raw_dim;
+        sig = fnv1a_mix(2166136261u, raw_dim);
+        for (DWORD i = 0; i < 16u; ++i) {
+            DWORD pos = (total_dw > 1u) ? (i * (total_dw - 1u)) / 15u : 0u;
+            sig = fnv1a_mix(sig, tdw[pos]);
+        }
         pixels_id = tex_ptr;
         kind = 3;
     } else if (tdw[0] == 0x6D786554u) { /* 'Texm' */
@@ -735,7 +853,8 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
         pixels_id = (const void *)(uintptr_t)tdw[4];
         if (!pixels_id || w == 0 || h == 0 || w > 4096u || h > 4096u)
             return NULL;
-        sig = *(const DWORD *)pixels_id;
+        sig = fnv1a_mix(fnv1a_mix(2166136261u, (w << 16) ^ h), (DWORD)(uintptr_t)pixels_id);
+        sig = sample_bytes_sig(sig, (const BYTE *)pixels_id, (size_t)w * (size_t)h);
         kind = 1;
     } else if (tdw[3] == 0x01F0CDABu || tdw[3] == 0x01EFCDABu) {
         int min_x = *(const int16_t *)(base + 0);
@@ -750,8 +869,34 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
         h = (DWORD)ih;
         ngb_key = base[8];
         ngb_magic = tdw[3];
-        sig = ngb_magic ^ tdw[4] ^ ((DWORD)ngb_key << 24);
-        pixels_id = (const void *)(uintptr_t)(ngb_magic ^ tdw[4]);
+        sig = fnv1a_mix(fnv1a_mix(fnv1a_mix(2166136261u, ngb_magic), (w << 16) ^ h), (DWORD)ngb_key);
+        if (ngb_magic == 0x01EFCDABu) {
+            const DWORD *row_offs = (const DWORD *)(base + 0x10u);
+            for (DWORD i = 0; i < 16u; ++i) {
+                DWORD y = (h > 1u) ? (i * (h - 1u)) / 15u : 0u;
+                DWORD roff = row_offs[y];
+                sig = fnv1a_mix(sig, roff);
+                if (roff >= 0x10u + h * 4u && roff < 0x1000000u) {
+                    const BYTE *p = base + roff;
+                    DWORD hdr = *(const DWORD *)p;
+                    sig = fnv1a_mix(sig, hdr);
+                    if (!(hdr & 0x8000u)) {
+                        int len = (int)((int32_t)hdr >> 16);
+                        if (len > 0) {
+                            DWORD sample_n = (DWORD)len;
+                            if (sample_n > w)
+                                sample_n = w;
+                            for (DWORD k = 0; k < sample_n && k < 4u; ++k)
+                                sig = fnv1a_mix(sig, (DWORD)p[4u + k]);
+                            sig = fnv1a_mix(sig, (DWORD)p[4u + sample_n / 2u]);
+                        }
+                    }
+                }
+            }
+        } else {
+            sig = sample_bytes_sig(sig, base + 0x10u, (size_t)w * (size_t)h);
+        }
+        pixels_id = base;
         kind = 2;
     } else {
         return NULL;
@@ -765,21 +910,29 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
     for (DWORD step = 0; step < TEX_CACHE_CAP; ++step) {
         DWORD idx = (hash + step) % TEX_CACHE_CAP;
         TexCacheEntry *e = &g_tex_cache[idx];
-        if (e->tex_ptr == tex_ptr && e->pixels_ptr == pixels_id &&
-            e->w == w && e->h == h && e->raw_dim == raw_dim && e->sig == sig && e->d3d_tex) {
-            e->last_frame = g_frame_counter;
-            return e;
-        }
         if (e->tex_ptr == NULL) {
             if (free_slot == TEX_CACHE_CAP)
                 free_slot = idx;
             break;
+        }
+        if (e->tex_ptr == TEX_TOMBSTONE) {
+            if (free_slot == TEX_CACHE_CAP)
+                free_slot = idx;
+            continue;
+        }
+        if (e->tex_ptr == tex_ptr && e->pixels_ptr == pixels_id &&
+            e->w == w && e->h == h && e->raw_dim == raw_dim && e->sig == sig && e->d3d_tex) {
+            e->last_frame = g_frame_counter;
+            return e;
         }
         if (e->tex_ptr == tex_ptr && e->raw_dim == raw_dim) {
             /* Тот же адрес, но изменились пиксели/размер — пересоздаём на месте. */
             if (e->d3d_tex)
                 IDirect3DTexture9_Release(e->d3d_tex);
             memset(e, 0, sizeof(*e));
+            e->tex_ptr = TEX_TOMBSTONE;
+            if (g_tex_cache_count > 0)
+                g_tex_cache_count--;
             free_slot = idx;
             break;
         }
@@ -791,17 +944,23 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
 
     DWORD slot = (free_slot < TEX_CACHE_CAP) ? free_slot : lru_slot;
     TexCacheEntry *e = &g_tex_cache[slot];
-    if (e->d3d_tex) {
-        IDirect3DTexture9_Release(e->d3d_tex);
-        e->d3d_tex = NULL;
+    if (e->tex_ptr != NULL && e->tex_ptr != TEX_TOMBSTONE) {
+        if (e->d3d_tex) {
+            IDirect3DTexture9_Release(e->d3d_tex);
+            e->d3d_tex = NULL;
+        }
+        e->tex_ptr = TEX_TOMBSTONE;
+        if (g_tex_cache_count > 0)
+            g_tex_cache_count--;
     }
 
+    IDirect3DTexture9 *new_tex = NULL;
     if (FAILED(IDirect3DDevice9_CreateTexture(
-            g_dev, w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_L8, D3DPOOL_DEFAULT, &e->d3d_tex, NULL)) || !e->d3d_tex)
+            g_dev, w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_L8, D3DPOOL_DEFAULT, &new_tex, NULL)) || !new_tex)
         return NULL;
 
     D3DLOCKED_RECT lr;
-    if (SUCCEEDED(IDirect3DTexture9_LockRect(e->d3d_tex, 0, &lr, NULL, D3DLOCK_DISCARD)) && lr.pBits) {
+    if (SUCCEEDED(IDirect3DTexture9_LockRect(new_tex, 0, &lr, NULL, D3DLOCK_DISCARD)) && lr.pBits) {
         BYTE *dst = (BYTE *)lr.pBits;
         if (kind == 2) {
             upload_ngb_to_l8(base, w, h, ngb_key, ngb_magic, dst, lr.Pitch);
@@ -813,9 +972,10 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
                 src += w;
             }
         }
-        IDirect3DTexture9_UnlockRect(e->d3d_tex, 0);
+        IDirect3DTexture9_UnlockRect(new_tex, 0);
     }
 
+    e->d3d_tex = new_tex;
     e->tex_ptr = tex_ptr;
     e->pixels_ptr = pixels_id;
     e->w = w;
@@ -823,6 +983,7 @@ static TexCacheEntry *get_or_upload_texture_locked(const void *tex_ptr, DWORD ra
     e->raw_dim = raw_dim;
     e->sig = sig;
     e->last_frame = g_frame_counter;
+    g_tex_cache_count++;
     return e;
 }
 
@@ -1499,18 +1660,30 @@ DWORD ngi_d3d9_get_palette_bgra(BYTE idx)
 
 void ngi_d3d9_invalidate_texture(const void *tex_ptr)
 {
-    if (!tex_ptr)
+    if (!tex_ptr || !g_dev)
         return;
     lock_d3d9();
+    if (g_tex_cache_count == 0) {
+        unlock_d3d9();
+        return;
+    }
+    BOOL removed = FALSE;
     for (DWORD i = 0; i < TEX_CACHE_CAP; ++i) {
-        if (g_tex_cache[i].tex_ptr == tex_ptr) {
+        const void *tp = g_tex_cache[i].tex_ptr;
+        if (tp != NULL && tp != TEX_TOMBSTONE &&
+            (tp == tex_ptr || g_tex_cache[i].pixels_ptr == tex_ptr)) {
             if (g_tex_cache[i].d3d_tex)
                 IDirect3DTexture9_Release(g_tex_cache[i].d3d_tex);
             memset(&g_tex_cache[i], 0, sizeof(g_tex_cache[i]));
+            g_tex_cache[i].tex_ptr = TEX_TOMBSTONE;
+            if (g_tex_cache_count > 0)
+                g_tex_cache_count--;
+            removed = TRUE;
         }
     }
     unlock_d3d9();
-    frame_interp_invalidate();
+    if (removed)
+        frame_interp_invalidate();
 }
 
 void ngi_d3d9_invalidate_fade(const void *fade_data_ptr)
@@ -1868,6 +2041,102 @@ void ngi_d3d9_draw_lines(const NgiD3d9Vertex *verts,
     unlock_d3d9();
 }
 
+static IDirect3DTexture9 *ensure_wheel_tex_locked(int hovered, const DWORD *spr, DWORD dim)
+{
+    if (hovered < 0 || hovered >= 9 || !spr || dim == 0)
+        return NULL;
+    if (g_wheel_tex_dim != dim) {
+        for (int i = 0; i < 9; ++i) {
+            if (g_wheel_tex[i]) {
+                IDirect3DTexture9_Release(g_wheel_tex[i]);
+                g_wheel_tex[i] = NULL;
+            }
+        }
+        g_wheel_tex_dim = dim;
+    }
+    if (g_wheel_tex[hovered])
+        return g_wheel_tex[hovered];
+
+    IDirect3DTexture9 *tex = NULL;
+    HRESULT hr = IDirect3DDevice9_CreateTexture(
+        g_dev, dim, dim, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+        &tex, NULL);
+    if (FAILED(hr) || !tex)
+        return NULL;
+
+    D3DLOCKED_RECT lr;
+    if (SUCCEEDED(IDirect3DTexture9_LockRect(tex, 0, &lr, NULL, D3DLOCK_DISCARD)) && lr.pBits) {
+        const size_t row_bytes = (size_t)dim * sizeof(DWORD);
+        if ((DWORD)lr.Pitch == row_bytes) {
+            memcpy(lr.pBits, spr, row_bytes * (size_t)dim);
+        } else {
+            BYTE *dst = (BYTE *)lr.pBits;
+            const DWORD *src = spr;
+            for (DWORD y = 0; y < dim; ++y) {
+                memcpy(dst, src, row_bytes);
+                dst += lr.Pitch;
+                src += dim;
+            }
+        }
+        IDirect3DTexture9_UnlockRect(tex, 0);
+    }
+    g_wheel_tex[hovered] = tex;
+    return tex;
+}
+
+static void draw_wheel_quad_locked(IDirect3DTexture9 *tex,
+                                   DWORD vp_w, DWORD vp_h,
+                                   int cx, int cy, int dim,
+                                   DWORD ui_w, DWORD ui_h,
+                                   BOOL linear_filter)
+{
+    if (!tex || vp_w == 0 || vp_h == 0 || ui_w == 0 || ui_h == 0 || dim <= 0)
+        return;
+
+    g_sc.valid = FALSE;
+    const int rad_c = dim / 2;
+    const float nx0 = (float)(cx - rad_c) / (float)ui_w;
+    const float nx1 = (float)(cx - rad_c + dim) / (float)ui_w;
+    const float ny0 = (float)(cy - rad_c) / (float)ui_h;
+    const float ny1 = (float)(cy - rad_c + dim) / (float)ui_h;
+
+    const float dx = 1.0f / (float)vp_w;
+    const float dy = 1.0f / (float)vp_h;
+    const float l = (2.0f * nx0 - 1.0f) - dx;
+    const float r = (2.0f * nx1 - 1.0f) - dx;
+    const float t = (1.0f - 2.0f * ny0) + dy;
+    const float b = (1.0f - 2.0f * ny1) + dy;
+    const QuadVertex verts[4] = {
+        { l, t, 0.5f, 1.0f, 0.0f, 0.0f },
+        { r, t, 0.5f, 1.0f, 1.0f, 0.0f },
+        { l, b, 0.5f, 1.0f, 0.0f, 1.0f },
+        { r, b, 0.5f, 1.0f, 1.0f, 1.0f },
+    };
+
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_ZENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_ZWRITEENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_SCISSORTESTENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_ALPHABLENDENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_SRCBLEND, D3DBLEND_ONE);
+    IDirect3DDevice9_SetRenderState(g_dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+
+    const DWORD flt = linear_filter ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+    IDirect3DDevice9_SetTexture(g_dev, 0, (IDirect3DBaseTexture9 *)tex);
+    IDirect3DDevice9_SetSamplerState(g_dev, 0, D3DSAMP_MINFILTER, flt);
+    IDirect3DDevice9_SetSamplerState(g_dev, 0, D3DSAMP_MAGFILTER, flt);
+    IDirect3DDevice9_SetSamplerState(g_dev, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9_SetSamplerState(g_dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetSamplerState(g_dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
+    IDirect3DDevice9_SetVertexDeclaration(g_dev, g_quad_vdecl);
+    IDirect3DDevice9_SetVertexShader(g_dev, g_vs_quad);
+    IDirect3DDevice9_SetPixelShader(g_dev, g_ps_quad_alpha);
+    IDirect3DDevice9_DrawPrimitiveUP(g_dev, D3DPT_TRIANGLESTRIP, 2, verts, sizeof(QuadVertex));
+}
+
 static void draw_fullscreen_quad_locked(IDirect3DTexture9 *tex,
                                         DWORD vp_w, DWORD vp_h,
                                         IDirect3DPixelShader9 *ps,
@@ -1979,10 +2248,8 @@ static BOOL present_3d_internal(HWND hwnd,
 
     IDirect3DSurface9 *bb_color = NULL;
     IDirect3DDevice9_GetBackBuffer(g_dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb_color);
-    if (bb_color) {
+    if (bb_color)
         IDirect3DDevice9_SetRenderTarget(g_dev, 0, bb_color);
-        IDirect3DDevice9_Release(bb_color);
-    }
     IDirect3DDevice9_SetDepthStencilSurface(g_dev, NULL);
 
     if (!reuse_ui && ui_bgra && ui_w > 0 && ui_h > 0 && ensure_upload_tex_locked(ui_w, ui_h, D3DFMT_A8R8G8B8))
@@ -2012,8 +2279,18 @@ static BOOL present_3d_internal(HWND hwnd,
     if (draw_vp.Y + draw_vp.Height > g_bb_h)
         draw_vp.Height = (draw_vp.Y < g_bb_h) ? (g_bb_h - draw_vp.Y) : 1u;
 
+    int gamma_pct = get_active_gamma_pct();
+    BOOL use_gamma = (gamma_pct != VIDEO_GAMMA_DEFAULT && g_ps_quad_opaque_gamma != NULL && bb_color != NULL &&
+                      ensure_gamma_rt_locked(draw_vp.Width, draw_vp.Height));
+
     if (SUCCEEDED(IDirect3DDevice9_BeginScene(g_dev))) {
-        IDirect3DDevice9_SetViewport(g_dev, &draw_vp);
+        if (use_gamma) {
+            D3DVIEWPORT9 comp_vp = { 0, 0, draw_vp.Width, draw_vp.Height, 0.0f, 1.0f };
+            IDirect3DDevice9_SetRenderTarget(g_dev, 0, g_gamma_rt_surf);
+            IDirect3DDevice9_SetViewport(g_dev, &comp_vp);
+        } else {
+            IDirect3DDevice9_SetViewport(g_dev, &draw_vp);
+        }
         BOOL filter_3d = (g_rt3d_w != draw_vp.Width || g_rt3d_h != draw_vp.Height);
         draw_fullscreen_quad_locked(g_rt3d_tex, draw_vp.Width, draw_vp.Height,
                                     g_ps_quad_opaque, FALSE, filter_3d);
@@ -2023,9 +2300,29 @@ static BOOL present_3d_internal(HWND hwnd,
             BOOL ui_downscale = (chk_w > draw_vp.Width || chk_h > draw_vp.Height);
             draw_fullscreen_quad_locked(g_upload_tex, draw_vp.Width, draw_vp.Height,
                                         g_ps_quad_alpha, TRUE, ui_downscale);
+            if (!settings_menu_is_active() && energy_wheel_is_active() && chk_w > 0 && chk_h > 0) {
+                int wcx = 0, wcy = 0, wdim = 0, whov = 0;
+                const DWORD *wspr = energy_wheel_get_overlay_sprite(hwnd, &wcx, &wcy, &wdim, &whov);
+                if (wspr && wdim > 0) {
+                    IDirect3DTexture9 *wtex = ensure_wheel_tex_locked(whov, wspr, (DWORD)wdim);
+                    if (wtex)
+                        draw_wheel_quad_locked(wtex, draw_vp.Width, draw_vp.Height,
+                                               wcx, wcy, wdim, chk_w, chk_h, ui_downscale);
+                }
+            }
+        }
+        if (use_gamma) {
+            IDirect3DDevice9_SetRenderTarget(g_dev, 0, bb_color);
+            IDirect3DDevice9_SetViewport(g_dev, &draw_vp);
+            set_gamma_ps_const_locked(gamma_pct);
+            draw_fullscreen_quad_locked(g_gamma_rt_tex, draw_vp.Width, draw_vp.Height,
+                                        g_ps_quad_opaque_gamma, FALSE, FALSE);
+            IDirect3DDevice9_SetTexture(g_dev, 0, NULL);
         }
         IDirect3DDevice9_EndScene(g_dev);
     }
+    if (bb_color)
+        IDirect3DDevice9_Release(bb_color);
 
     QueryPerformanceCounter(&t2);
     HRESULT hr;
@@ -2157,8 +2454,13 @@ BOOL ngi_d3d9_present_bgra(HWND hwnd,
     if (SUCCEEDED(IDirect3DDevice9_BeginScene(g_dev))) {
         IDirect3DDevice9_SetViewport(g_dev, &draw_vp);
         BOOL bg_downscale = (pres_w > draw_vp.Width || pres_h > draw_vp.Height);
+        int gamma_pct = get_active_gamma_pct();
+        BOOL use_gamma = (gamma_pct != VIDEO_GAMMA_DEFAULT && g_ps_quad_opaque_gamma != NULL);
+        if (use_gamma)
+            set_gamma_ps_const_locked(gamma_pct);
         draw_fullscreen_quad_locked(g_upload_tex, draw_vp.Width, draw_vp.Height,
-                                    g_ps_quad_opaque, FALSE, bg_downscale);
+                                    use_gamma ? g_ps_quad_opaque_gamma : g_ps_quad_opaque,
+                                    FALSE, bg_downscale);
         IDirect3DDevice9_EndScene(g_dev);
     }
 

@@ -12,6 +12,7 @@ typedef const BYTE *(__stdcall *FnNgiGetPalette)(void);
 typedef void (__fastcall *FnNgiUpdateFade)(BYTE *ctx, void *unused_edx);
 typedef void (__stdcall *FnNgiFreeTexture)(void *tex);
 typedef void (__stdcall *FnNgiFreeFadeTable)(void *ft);
+typedef void (__stdcall *FnNgiFree)(void *ptr);
 
 static BOOL               g_ngi_hooks_init = FALSE;
 static uintptr_t          g_ngi_base = 0;
@@ -20,8 +21,10 @@ static FnNgiUpdateFade    p_ngiUpdateFade = NULL;
 
 static FnNgiFreeTexture   real_ngiFreeTexture = NULL;
 static FnNgiFreeFadeTable real_ngiFreeFadeTable = NULL;
+static FnNgiFree          real_ngiFree = NULL;
 static BYTE               g_tramp_free_tex[16];
 static BYTE               g_tramp_free_fade[16];
+static BYTE               g_tramp_free[16];
 
 static uintptr_t g_readable_pages[16];
 
@@ -71,6 +74,16 @@ static void __stdcall hook_ngiFreeFadeTable(void *ft)
     }
     if (real_ngiFreeFadeTable)
         real_ngiFreeFadeTable(ft);
+}
+
+static void __stdcall hook_ngiFree(void *ptr)
+{
+    if (ptr) {
+        clear_readable_page_cache();
+        ngi_d3d9_invalidate_texture(ptr);
+    }
+    if (real_ngiFree)
+        real_ngiFree(ptr);
 }
 
 static BOOL install_trampoline(void *target, const BYTE *expected, size_t steal_len,
@@ -132,6 +145,14 @@ void ngi_3d_install_ngi_hooks(void)
     static const BYTE exp_free_ft[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 };
     install_trampoline((void *)(g_ngi_base + NR(0x0DAF0u)), exp_free_ft, 5,
                        g_tramp_free_fade, (void *)hook_ngiFreeFadeTable, (void **)&real_ngiFreeFadeTable);
+
+    /* ngiFree: 56 8B 74 24 08 (5 байт) — идентично во всех 7 изданиях */
+    void *fn_free = (void *)GetProcAddress(hNgi, "ngiFree");
+    static const BYTE exp_free[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 };
+    if (fn_free) {
+        install_trampoline(fn_free, exp_free, 5,
+                           g_tramp_free, (void *)hook_ngiFree, (void **)&real_ngiFree);
+    }
 }
 
 void ngi_3d_sync_palette(void)
@@ -1763,7 +1784,7 @@ void ngi_3d_replay_ngb_quad(const Ngi3dCamSnapshot *cam,
         return;
     }
 
-    enum { ROT_SEGS = 36 };
+    enum { ROT_SEGS = 64 };
     NgiD3d9Vertex tris[ROT_SEGS * 3];
     float aw = (sw < 0.0f) ? -sw : sw;
     float ah = (sh < 0.0f) ? -sh : sh;

@@ -14,6 +14,7 @@ OUT_PATH = os.path.join(os.path.dirname(HERE), "ngi_d3d9_shaders.h")
 SHADERS = [
     ("vs_3_0", "VS_Quad", "g_d3d9_vs_quad"),
     ("ps_3_0", "PS_QuadOpaque", "g_d3d9_ps_quad_opaque"),
+    ("ps_3_0", "PS_QuadOpaqueGamma", "g_d3d9_ps_quad_opaque_gamma"),
     ("ps_3_0", "PS_QuadAlpha", "g_d3d9_ps_quad_alpha"),
     ("vs_3_0", "VS_World3D", "g_d3d9_vs_world3d"),
     ("ps_3_0", "PS_PalettedLit", "g_d3d9_ps_pal_lit"),

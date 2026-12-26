@@ -58,14 +58,20 @@
 #define PARKAN_RET_TOOLTIP_RECT      PV(0x004086A9u)
 #define PARKAN_RET_TARGET_ICON_1     PV(0x0042704Du)
 #define PARKAN_RET_TARGET_ICON_2     PV(0x004273B6u)
+#define PARKAN_ADDR_PROJ_SPACE_PTS   PV(0x0042BAA0u)
 
-#define G_GAME_MODE         (*(const volatile DWORD *)PV(0x0044A7E8u))
-#define G_FULLSCREEN_3D     (*(const volatile DWORD *)PV(0x004AA484u))
-#define G_VRT_3D            (*(void *const volatile *)PV(0x004AA494u))
-#define G_NUM_STARS         (*(const volatile int   *)PV(0x0044A81Cu))
-#define G_CENTER_X          (*(const volatile int   *)PV(0x0049E5C8u))
-#define G_CENTER_Y          (*(const volatile int   *)PV(0x0049E5CCu))
-#define G_SHAKE_Y           (*(const volatile int   *)PV(0x004AA140u))
+#define G_GAME_MODE         (*(const volatile DWORD  *)PV(0x0044A7E8u))
+#define G_FULLSCREEN_3D     (*(const volatile DWORD  *)PV(0x004AA484u))
+#define G_VRT_3D            (*(void *const volatile  *)PV(0x004AA494u))
+#define G_MAX_X_PROJ        (*(const volatile int    *)PV(0x0044A814u))
+#define G_MAX_Y_PROJ        (*(const volatile int    *)PV(0x0044A818u))
+#define G_NUM_STARS         (*(const volatile int    *)PV(0x0044A81Cu))
+#define G_FOCAL_D           (*(const volatile double *)PV(0x0049E388u))
+#define G_CENTER_X          (*(const volatile int    *)PV(0x0049E5C8u))
+#define G_CENTER_Y          (*(const volatile int    *)PV(0x0049E5CCu))
+#define G_PROJ_2D_ADDR      PV(0x0049E5F0u)
+#define G_PROJ_2D_CNT       (*(volatile int          *)PV(0x004AA4C0u))
+#define G_SHAKE_Y           (*(const volatile int    *)PV(0x004AA140u))
 #define G_VIS_OBJ_COUNT     (*(const volatile int   *)PV(0x004A5CD8u))
 #define G_TARGET_LOCK_ANIM  (*(const volatile int   *)PV(0x004A5B6Cu))
 #define G_VIS_OBJ_TABLE_ADDR PV(0x004A6B18u)
@@ -199,6 +205,7 @@ static int              g_gpu_h            = 0;
 static int              g_gpu_lo_w         = 0;
 static BOOL             g_gpu_has_frame    = FALSE;
 static BOOL             g_gpu_rec_dirty    = FALSE;
+static BOOL             g_gpu_rec_ready    = FALSE;
 static BOOL             g_gpu_pending_clear = FALSE;
 static int              g_gpu_clear_color  = 0;
 static int              g_gpu_clear_flags  = 3;
@@ -1471,6 +1478,7 @@ static void __stdcall hook_n3dClearBuffers(void *vrt, int color, uint32_t z_bits
                 frame_interp_space_record_clear(vrt, color, z_bits, flags, gpu_w, gpu_h, gpu_lo_w, 480);
                 g_gpu_has_frame = TRUE;
                 g_gpu_rec_dirty = TRUE;
+                g_gpu_rec_ready = FALSE;
                 return;
             }
             if (ngi_d3d9_in_scene_3d() && g_gpu_w == gpu_w && g_gpu_h == gpu_h && g_gpu_lo_w == gpu_lo_w) {
@@ -1500,6 +1508,7 @@ static void __stdcall hook_vrtUnbind(void *vrt)
             ngi_d3d9_discard_scene_3d();
         g_gpu_has_frame = FALSE;
         g_gpu_rec_dirty = FALSE;
+        g_gpu_rec_ready = FALSE;
         g_gpu_pending_clear = FALSE;
         memset(g_hud_mask, 0, sizeof(g_hud_mask));
         memset(g_vrt3d_shaded, 0, sizeof(g_vrt3d_shaded));
@@ -1677,6 +1686,86 @@ static void patch_rel32_call(DWORD call_addr, DWORD expected_target, void *hook)
     }
 }
 
+/*
+ * Замена функции проекции 3D-точек космоса (0x0042BAA0 / 0x0042BAC0 / 0x00408E90).
+ * Оригинальная 0x0041E9BC отсекает объекты по координатам их центра |sx| <= G_MAX_X,
+ * |sy| <= G_MAX_Y (479 по вертикали), из-за чего вблизи планеты (радиус ~400 px) она
+ * целиком исчезает при повороте вокруг оси, пока треть экрана всё ещё занята планетой.
+ * Звёзды (0..nstars-1) по-прежнему отсекаются строго по (G_MAX_X, G_MAX_Y), а для
+ * объектов космоса (nstars..nstars+144) запас увеличен на +1200 px; точное отсечение
+ * по экранному bbox выполняет последующий цикл 0x00426983..0x00426A6D.
+ */
+static void __cdecl hook_proj_space_pts(void)
+{
+    typedef struct {
+        int sx;
+        int sy;
+        int idx;
+    } Proj2dEntry;
+
+    if (!is_committed((const void *)PV(0x0044A81Cu)) ||
+        !is_committed((const void *)G_CAM_PTS_ADDR) ||
+        !is_committed((const void *)G_PROJ_2D_ADDR) ||
+        !is_committed((const void *)PV(0x004AA4C0u)))
+        return;
+
+    int nstars = G_NUM_STARS;
+    if (nstars < 0) nstars = 0;
+    if (nstars > 2065) nstars = 2065;
+    int total = nstars + 145;
+
+    const ParkanCamPt *pts = (const ParkanCamPt *)(uintptr_t)G_CAM_PTS_ADDR;
+    Proj2dEntry *out = (Proj2dEntry *)(uintptr_t)G_PROJ_2D_ADDR;
+    double focal = G_FOCAL_D;
+    float star_mx = (float)G_MAX_X_PROJ;
+    float star_my = (float)G_MAX_Y_PROJ;
+    if (star_mx < 639.0f) star_mx = 639.0f;
+    if (star_my < 479.0f) star_my = 479.0f;
+    float obj_mx = star_mx + 1200.0f;
+    float obj_my = star_my + 1200.0f;
+
+    int cnt = 0;
+    for (int i = 0; i < total; ++i) {
+        float z = pts[i].z;
+        if (!(z > 1e-5f))
+            continue;
+        float inv_z = (float)(focal / (double)z);
+        float sx = pts[i].x * inv_z;
+        float mx = (i < nstars) ? star_mx : obj_mx;
+        if (fabsf(sx) > mx)
+            continue;
+        float sy = pts[i].y * inv_z;
+        float my = (i < nstars) ? star_my : obj_my;
+        if (fabsf(sy) > my)
+            continue;
+        out[cnt].sx  = (int)lrintf(sx);
+        out[cnt].sy  = (int)lrintf(sy);
+        out[cnt].idx = i;
+        cnt++;
+    }
+    G_PROJ_2D_CNT = cnt;
+}
+
+static void patch_proj_space_pts_entry(void)
+{
+    BYTE *p = (BYTE *)(uintptr_t)PARKAN_ADDR_PROJ_SPACE_PTS;
+    if (!is_committed(p))
+        return;
+    BOOL match = game_is_first_edition()
+        ? (p[0] == 0xDBu && p[1] == 0x05u)
+        : (p[0] == 0x55u && p[1] == 0x8Bu && p[2] == 0xECu);
+    if (!match)
+        return;
+    DWORD old_prot = 0;
+    if (VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        p[0] = 0xE9u;
+        int32_t rel = (int32_t)((uintptr_t)&hook_proj_space_pts - ((uintptr_t)p + 5u));
+        memcpy(p + 1, &rel, sizeof(rel));
+        VirtualProtect(p, 5, old_prot, &old_prot);
+        FlushInstructionCache(GetCurrentProcess(), p, 5);
+    }
+}
+
 /* ==================== Публичный API ==================== */
 
 void space_hires_init(void)
@@ -1710,6 +1799,7 @@ void space_hires_init(void)
     patch_rel32_call(PARKAN_CALL_TARGET_BOX_SHIP, PARKAN_ADDR_TARGET_BOX,  (void *)hook_draw_target_box_ship);
     if (!game_is_first_edition())
         patch_rel32_call(PARKAN_CALL_TARGET_BOX_OBJ,  PARKAN_ADDR_TARGET_BOX,  (void *)hook_draw_target_box_obj);
+    patch_proj_space_pts_entry();
 }
 
 void space_hires_sync_config(void)
@@ -1729,6 +1819,7 @@ void space_hires_sync_config(void)
     if (g_gpu_w > 0 && (!use_gpu || gw != g_gpu_w || gh != g_gpu_h || glo != g_gpu_lo_w)) {
         g_gpu_has_frame = FALSE;
         g_gpu_rec_dirty = FALSE;
+        g_gpu_rec_ready = FALSE;
         g_gpu_w = 0;
         g_gpu_h = 0;
         ngi_d3d9_discard_scene_3d();
@@ -1746,6 +1837,7 @@ void space_hires_invalidate_frame(void)
         ngi_d3d9_discard_scene_3d();
     g_gpu_has_frame = FALSE;
     g_gpu_rec_dirty = FALSE;
+    g_gpu_rec_ready = FALSE;
     g_gpu_pending_clear = FALSE;
     memset(g_hud_mask, 0, sizeof(g_hud_mask));
     LeaveCriticalSection(&g_hi_cs);
@@ -1757,6 +1849,13 @@ void space_hires_on_vrt3d_flush(uintptr_t ret_addr)
     if (ret_addr == PARKAN_RET_HYPERSPACE_FLUSH) {
         space_hires_invalidate_frame();
         return;
+    }
+    if (g_gpu_rec_dirty) {
+        ensure_cs_init();
+        EnterCriticalSection(&g_hi_cs);
+        if (g_gpu_rec_dirty)
+            g_gpu_rec_ready = TRUE;
+        LeaveCriticalSection(&g_hi_cs);
     }
     if (g_vrt_hi && g_hi_frame_dirty) {
         snapshot_vrt_hi_pixels();
@@ -1990,18 +2089,24 @@ BOOL space_hires_present_d3d9(HWND hwnd,
 
     ensure_cs_init();
     EnterCriticalSection(&g_hi_cs);
-    if (!g_gpu_has_frame || (!ngi_d3d9_has_frame_3d() && !ngi_d3d9_in_scene_3d() && !g_gpu_rec_dirty) ||
-        g_gpu_lo_w != (int)pres_w) {
+    if (!g_gpu_has_frame || g_gpu_lo_w != (int)pres_w) {
         LeaveCriticalSection(&g_hi_cs);
         return FALSE;
     }
-    if (g_gpu_rec_dirty && frame_interp_space_has_pending_rec()) {
+    if (!ngi_d3d9_has_frame_3d() && !ngi_d3d9_in_scene_3d() && !g_gpu_rec_ready) {
+        BOOL defer_first = (g_gpu_rec_dirty && frame_interp_space_has_pending_rec());
+        LeaveCriticalSection(&g_hi_cs);
+        return defer_first;
+    }
+    if (g_gpu_rec_ready && g_gpu_rec_dirty && frame_interp_space_has_pending_rec()) {
         if (!frame_interp_space_commit_and_render(hwnd, g_gpu_w, g_gpu_h, g_gpu_lo_w, 480)) {
             g_gpu_rec_dirty = FALSE;
+            g_gpu_rec_ready = FALSE;
             LeaveCriticalSection(&g_hi_cs);
             return FALSE;
         }
         g_gpu_rec_dirty = FALSE;
+        g_gpu_rec_ready = FALSE;
     }
 
     int pw = (int)pres_w;

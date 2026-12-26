@@ -8,11 +8,14 @@
 #include <string.h>
 
 #include "iv32.h"
+#include "iv41.h"
 #include "rle8.h"
 
 #define NAV_MAGIC        0x6976614Eu /* 'Navi' */
 #define FOURCC_IV32      0x32335649u /* 'IV32' */
 #define FOURCC_iv32      0x32337669u /* 'iv32' */
+#define FOURCC_IV41      0x31345649u /* 'IV41' */
+#define FOURCC_iv41      0x31347669u /* 'iv41' */
 #define FOURCC_mrle      0x656C726Du /* 'mrle' */
 
 #define CHUNK_FLAG_AUDIO 0x02u
@@ -81,11 +84,13 @@ struct NavVideo {
     int                   is_open;
     int                   cur_frame;
     int                   is_iv32;
+    int                   is_iv41;
     int                   is_rle8;
     uint32_t              palette_bgra[256];
     uint8_t              *idx_buf;
     uint32_t             *frame_bgra;
     Iv32Decoder          *iv32;
+    Iv41Decoder          *iv41;
 };
 
 /* --- Вспомогательный вывод кадра --- */
@@ -189,13 +194,21 @@ static int decode_chunk_video(NavVideo *self, uint32_t frame_idx)
         return (r < 0) ? -1 : 0;
     }
 
+    if (self->is_iv41) {
+        int ow = 0, oh = 0;
+        int r = iv41_decode_frame(self->iv41, vdata, rec->v_sz,
+                                  self->frame_bgra, self->width, &ow, &oh);
+        return (r < 0) ? -1 : 0;
+    }
+
     if (self->is_rle8) {
-        return rle8_decode_frame(vdata, rec->v_sz,
-                                 self->width, self->height,
-                                 self->palette_bgra,
-                                 self->idx_buf,
-                                 self->frame_bgra,
-                                 self->width);
+        int r = rle8_decode_frame(vdata, rec->v_sz,
+                                  self->width, self->height,
+                                  self->palette_bgra,
+                                  self->idx_buf,
+                                  self->frame_bgra,
+                                  self->width);
+        return (r < 0) ? -1 : 0;
     }
 
     /* Простейший запасной вариант BI_RGB 8bpp (bottom-up) */
@@ -407,6 +420,10 @@ static void __stdcall nav_close(NavVideo *self)
         iv32_destroy(self->iv32);
         self->iv32 = NULL;
     }
+    if (self->iv41) {
+        iv41_destroy(self->iv41);
+        self->iv41 = NULL;
+    }
     free(self->frame_bgra);
     self->frame_bgra = NULL;
     free(self->idx_buf);
@@ -434,6 +451,7 @@ static void __stdcall nav_close(NavVideo *self)
     self->is_open   = 0;
     self->cur_frame = 0;
     self->is_iv32   = 0;
+    self->is_iv41   = 0;
     self->is_rle8   = 0;
 }
 
@@ -534,6 +552,14 @@ static int __stdcall nav_open(NavVideo *self, HWND hwnd, const char *filename)
             nav_close(self);
             return 5;
         }
+    } else if (tag == FOURCC_iv41 || tag == FOURCC_IV41 ||
+               comp == FOURCC_IV41 || comp == FOURCC_iv41) {
+        self->is_iv41 = 1;
+        self->iv41 = iv41_create();
+        if (!self->iv41) {
+            nav_close(self);
+            return 5;
+        }
     } else if (comp == BI_RLE8 || tag == FOURCC_mrle) {
         self->is_rle8 = 1;
         self->idx_buf = (uint8_t *)calloc(npixels, 1);
@@ -568,6 +594,21 @@ static int __stdcall nav_play(NavVideo *self, NavAbortCallback abort_cb, DWORD u
         total_frames = hdr->num_chunks;
     if (total_frames == 0)
         return 0;
+
+    /*
+     * Windows AppCompat (sysmain.sdb SingleProcAffinity) сажает PARKAN.EXE на одно ядро CPU 0,
+     * из-за чего поток микшера DirectSound/WASAPI и главный поток nav_play периодически
+     * голодают одновременно (фризы звука и видео на 300-500 мс). На время проигрывания ролика
+     * временно разрешаем все доступные ядра и включаем 1-мс разрешение таймера, затем возвращаем.
+     */
+    DWORD_PTR saved_aff = 0, sys_aff = 0;
+    BOOL changed_aff = FALSE;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &saved_aff, &sys_aff) &&
+        sys_aff != 0 && saved_aff != sys_aff) {
+        if (SetProcessAffinityMask(GetCurrentProcess(), sys_aff))
+            changed_aff = TRUE;
+    }
+    BOOL timer_hi = (timeBeginPeriod(1) == TIMERR_NOERROR);
 
     NavAudioRing audio;
     audio_ring_init(self, &audio);
@@ -644,11 +685,15 @@ static int __stdcall nav_play(NavVideo *self, NavAbortCallback abort_cb, DWORD u
             if (decoded_any)
                 blit_frame_to_hwnd(self);
         } else {
-            Sleep(5);
+            Sleep(2);
         }
     }
 
     audio_ring_close(&audio);
+    if (timer_hi)
+        timeEndPeriod(1);
+    if (changed_aff)
+        SetProcessAffinityMask(GetCurrentProcess(), saved_aff);
     return aborted;
 }
 

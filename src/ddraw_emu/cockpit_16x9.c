@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "cockpit_16x9.h"
+#include "gameplay_fixes.h"
 #include "cockpit_16x9_art.h"
 #include "cockpit_21x9_art.h"
 #include "video_config.h"
@@ -502,8 +503,73 @@ static void install_red_arrows_hook(void)
  * Временно переводим их в 640x480 на время вызова, чтобы работали клик, наведение
  * и позиция всплывающего названия звезды/планеты, а также клик по целям на радаре.
  */
-static void call_mfd_map_shifted(FnDrawMfdMap fn, int mfd_idx, int cx, int cy, int arg3)
+/*
+ * В оригинале глобалы g_sel_cluster_idx (0x0049DA78) и g_sel_star_idx (0x0049D99C)
+ * пересчитываются только при отрисовке экрана 7 (0x0040BFFD, 0x0040C5DF, 0x0040C5EB).
+ * Когда вторая половина МФД занята другим экраном (например, инвентарём), при
+ * переходе между звёздными скоплениями эти индексы не обновляются, и DrawStarmap
+ * показывает названия звёзд изначального скопления. Синхронизируем их напрямую
+ * по таблице звёзд (0x00471D1C, шаг 0x40: +0=сектор, +1=скопление, +2=звезда).
+ */
+static void sync_starmap_selection_globals(void)
 {
+    int *p_map_mode = (int *)PV(0x0049DA50u);
+    int *p_star_cnt = (int *)PV(0x00471D14u);
+    const BYTE *stars_sec = (const BYTE *)PV(0x00471D1Cu);
+    if (!is_committed(p_map_mode) || !is_committed(p_star_cnt) || !is_committed(stars_sec))
+        return;
+
+    int mode = *p_map_mode;
+    if (mode != 1 && mode != 2)
+        return;
+
+    int *p_cur_sec  = (int *)PV(0x0049DA58u);
+    int *p_cur_cl   = (int *)PV(0x0049DA5Cu);
+    int *p_cur_st   = (int *)PV(0x0049DA60u);
+    int *p_sel_sec  = (int *)PV(0x0049DA68u);
+    int *p_sel_cl   = (int *)PV(0x0049DA6Cu);
+    int *p_sel_st   = (int *)PV(0x0049DA70u);
+    int *p_cl_idx   = (int *)PV(0x0049DA78u);
+    int *p_star_idx = (int *)PV(0x0049D99Cu);
+    int *p_jump_tmr = (int *)PV(0x004AA548u);
+    if (!is_committed(p_cur_sec) || !is_committed(p_sel_st) ||
+        !is_committed(p_cl_idx)  || !is_committed(p_star_idx) ||
+        !is_committed(p_jump_tmr))
+        return;
+
+    int cnt = *p_star_cnt;
+    if (cnt <= 0 || cnt > 4096)
+        return;
+
+    int sec = (*p_sel_sec == -1) ? *p_cur_sec : *p_sel_sec;
+    int cl  = (*p_sel_cl  == -1) ? *p_cur_cl  : *p_sel_cl;
+    int st  = (*p_sel_st  == -1) ? *p_cur_st  : *p_sel_st;
+
+    int prev_cl = 0;
+    int cl_idx  = 0;
+    for (int i = 0; i < cnt; ++i) {
+        const BYTE *e = stars_sec + (size_t)i * 0x40u;
+        int e_sec = (int)e[0];
+        int e_cl  = (int)e[1];
+        int e_st  = (int)e[2];
+        if (prev_cl != e_cl) {
+            cl_idx++;
+            prev_cl = e_cl;
+        }
+        if (e_sec == sec && e_cl == cl) {
+            *p_cl_idx = cl_idx;
+            if (mode == 2 && *p_jump_tmr == 0 && e_st == st) {
+                *p_star_idx = i;
+                break;
+            }
+        }
+    }
+}
+
+static void call_mfd_map_shifted(FnDrawMfdMap fn, int map_kind, int mfd_idx, int cx, int cy, int arg3)
+{
+    static int s_last_map_kind = 0; /* 1 = starmap, 2 = planetmap */
+
     int xoff = cockpit_16x9_is_wide_surface() ? cockpit_16x9_get_xoff() : 0;
     BOOL shift = (xoff != 0 &&
                   is_committed((const void *)PV(0x004A7948u)) &&
@@ -516,7 +582,51 @@ static void call_mfd_map_shifted(FnDrawMfdMap fn, int mfd_idx, int cx, int cy, i
         G_CLICK_X = orig_click_x - xoff;
         G_MOUSE_X = orig_mouse_x - xoff;
     }
+
+    if (map_kind == 1)
+        sync_starmap_selection_globals();
+
+    if (mfd_idx == 0 || mfd_idx == 1)
+        gameplay_fixes_on_mfd_map_frame(mfd_idx);
+
+    /*
+     * QoL: DrawStarmap (0x0040ED7E) и DrawPlanetmap (0x0040F6AD) принудительно
+     * перезаписывают вторую половину МФД экраном 7 (инфо звезды) или 5 (инфо планеты),
+     * не давая открыть на ней 1-экранный блок (инвентарь, статус, связь, планету и т.д.).
+     * Разрешаем обновление второй половины только если на ней показан парный экран
+     * текущего вида карты (7 для звёздной карты, 5 для карты системы) или только что
+     * произошёл переход зума между звёздной картой и картой системы (7 <-> 5).
+     */
+    int *mfd_tbl = (int *)PV(0x0049DA84u);
+    int  other   = (mfd_idx == 0) ? 1 : 0;
+    BOOL preserve_other = FALSE;
+    int  saved_other_state  = 0;
+    int  saved_other_screen = 0;
+    if ((mfd_idx == 0 || mfd_idx == 1) && is_committed(mfd_tbl)) {
+        saved_other_state  = mfd_tbl[other * 2];
+        saved_other_screen = mfd_tbl[other * 2 + 1];
+        BOOL allow_pair_update = FALSE;
+        if (map_kind == 1) {
+            allow_pair_update = (saved_other_screen == 7) ||
+                                (saved_other_screen == 5 && s_last_map_kind == 2);
+        } else if (map_kind == 2) {
+            allow_pair_update = (saved_other_screen == 5) ||
+                                (saved_other_screen == 7 && s_last_map_kind == 1);
+        }
+        if (!allow_pair_update)
+            preserve_other = TRUE;
+    }
+    s_last_map_kind = map_kind;
+
     fn(mfd_idx, cx, cy, arg3);
+
+    if (map_kind == 1)
+        sync_starmap_selection_globals();
+
+    if (preserve_other) {
+        mfd_tbl[other * 2]     = saved_other_state;
+        mfd_tbl[other * 2 + 1] = saved_other_screen;
+    }
     if (shift) {
         G_CLICK_X = orig_click_x;
         G_MOUSE_X = orig_mouse_x;
@@ -525,12 +635,12 @@ static void call_mfd_map_shifted(FnDrawMfdMap fn, int mfd_idx, int cx, int cy, i
 
 static void __cdecl hook_draw_starmap(int mfd_idx, int cx, int cy, int arg3)
 {
-    call_mfd_map_shifted((FnDrawMfdMap)PARKAN_ADDR_STARMAP_FN, mfd_idx, cx, cy, arg3);
+    call_mfd_map_shifted((FnDrawMfdMap)PARKAN_ADDR_STARMAP_FN, 1, mfd_idx, cx, cy, arg3);
 }
 
 static void __cdecl hook_draw_planetmap(int mfd_idx, int cx, int cy, int arg3)
 {
-    call_mfd_map_shifted((FnDrawMfdMap)PARKAN_ADDR_PLANETMAP_FN, mfd_idx, cx, cy, arg3);
+    call_mfd_map_shifted((FnDrawMfdMap)PARKAN_ADDR_PLANETMAP_FN, 2, mfd_idx, cx, cy, arg3);
 }
 
 static void __cdecl hook_draw_radar_cockpit(void *vrt)

@@ -777,8 +777,8 @@ static void __stdcall hook_w3d_n3dClearBuffers(void *vrt, int color, uint32_t z_
             g_gpu_w = gpu_w;
             g_gpu_h = gpu_h;
             g_gpu_lo_w = gpu_lo_w;
-            g_gpu_has_frame = TRUE;
-            g_gpu_frame_dirty = TRUE;
+            /* Не помечаем g_gpu_frame_dirty на одном clear: если в тике не будет
+               3D-примитивов (межзонный переход, пауза), сохраняем предыдущий 3D-кадр. */
             frame_interp_w3d_record_clear(vrt, color, z_bits, flags, gpu_w, gpu_h, gpu_lo_w, 480);
             clear_vrt3d_and_init_visor_mask(vrt);
             return;
@@ -927,7 +927,14 @@ static void __stdcall hook_w3d_vrtLine(void *vrt, int color, DWORD pattern,
 
 static void __stdcall hook_w3d_vrtPutShadedNgb(void *vrt, void *ngb)
 {
-    walk3d_hires_invalidate_frame();
+    /*
+     * 1002AD00 (загрузка шлема при посадке) и 1002A9A0 (выключение HUD) вызывают
+     * vrtPutShadedNgb для 2D-буферов энергии и оружия (vrt_energy / vrt_weapon).
+     * Инвалидируем 3D-кадр только если затенённый NGB рисуется в сам 3D-визор (vrt_3d),
+     * иначе первый 3D-кадр интерьера корабля стирается во время анимации заполнения шкал.
+     */
+    if (vrt && vrt == get_w3d_vrt3d())
+        walk3d_hires_invalidate_frame();
     if (real_w3d_vrtPutShadedNgb)
         real_w3d_vrtPutShadedNgb(vrt, ngb);
 }

@@ -24,6 +24,11 @@ typedef enum {
     VIDEO_RENDERER_COUNT = 2
 } VideoRenderer;
 
+#define VIDEO_GAMMA_MIN     50
+#define VIDEO_GAMMA_MAX     200
+#define VIDEO_GAMMA_STEP    5
+#define VIDEO_GAMMA_DEFAULT 100
+
 typedef struct {
     DWORD width;
     DWORD height;
@@ -32,6 +37,7 @@ typedef struct {
     int   renderer;
     int   ssaa;    /* 1, 2, 3, 4 (активно только для D3D9) */
     int   fps_cap; /* 0 = как скорость игры, либо 60, 90, 120, 144, 240 */
+    int   gamma;   /* 50..200 (0.50..2.00, шаг 5, 100 = 1.00; активно только для D3D9) */
 } VideoConfig;
 
 typedef struct {
@@ -58,6 +64,7 @@ int  video_config_get_fps_option_count(void);
 int  video_config_get_fps_option(int idx);
 int  video_config_find_fps_index(int fps_cap);
 int  video_config_get_effective_fps(const VideoConfig *cfg);
+int  video_config_get_effective_gamma(const VideoConfig *cfg);
 
 void video_config_get_viewport(HWND hwnd, RECT *out_vp);
 BOOL WINAPI ParkanGetViewportRect(HWND hwnd, RECT *out_vp);

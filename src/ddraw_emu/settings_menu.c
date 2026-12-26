@@ -26,6 +26,7 @@
 #include "walk3d_16x9.h"
 #include "walk3d_hires.h"
 #include "space_hires.h"
+#include "ngi_d3d9.h"
 #include "winmm_fallback.h"
 #include "game_ver.h"
 
@@ -74,6 +75,7 @@ void          settings_menu_patch_font_glyph_color(void *font_ptr, BYTE ch, BYTE
 #define S_SSAA           "SSAA"
 #define S_FPS_CAP        LSTR("\xD7\xE0\xF1\xF2\xEE\xF2\xE0 \xEA\xE0\xE4\xF0\xEE\xE2", "Frame Rate")
 #define S_FPS_GAME_SPEED LSTR("\xCA\xE0\xEA \xF1\xEA\xEE\xF0\xEE\xF1\xF2\xFC \xE8\xE3\xF0\xFB", "Match Game Speed")
+#define S_GAMMA          LSTR("\xC3\xE0\xEC\xEC\xE0", "Gamma")
 #define S_APPLY          LSTR("\xCF\xF0\xE8\xEC\xE5\xED\xE8\xF2\xFC", "Apply")
 #define S_BACK           LSTR("\xCD\xE0\xE7\xE0\xE4", "Back")
 #define S_CAT_VIDEO      LSTR("\xC2\xE8\xE4\xE5\xEE", "Video")
@@ -411,6 +413,12 @@ static void format_fps_row(const VideoConfig *cfg, char *out, size_t cap)
         _snprintf_s(out, cap, _TRUNCATE, "%s: %d", S_FPS_CAP, shown);
 }
 
+static void format_gamma_row(const VideoConfig *cfg, char *out, size_t cap)
+{
+    int shown = video_config_get_effective_gamma(cfg);
+    _snprintf_s(out, cap, _TRUNCATE, "%s: %d.%02d", S_GAMMA, shown / 100, shown % 100);
+}
+
 static void step_settings_row(VideoConfig *staged, int row_1based, int dir)
 {
     if (row_1based == 1) {
@@ -445,6 +453,15 @@ static void step_settings_row(VideoConfig *staged, int row_1based, int dir)
             int idx = video_config_find_fps_index(staged->fps_cap);
             idx = (idx + dir + cnt) % cnt;
             staged->fps_cap = video_config_get_fps_option(idx);
+        }
+    } else if (row_1based == 7) {
+        if (staged->renderer == VIDEO_RENDERER_D3D9) {
+            int g = staged->gamma + dir * VIDEO_GAMMA_STEP;
+            if (g > VIDEO_GAMMA_MAX)
+                g = VIDEO_GAMMA_MIN;
+            else if (g < VIDEO_GAMMA_MIN)
+                g = VIDEO_GAMMA_MAX;
+            staged->gamma = g;
         }
     }
 }
@@ -654,27 +671,30 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
         poll_non_input_messages();
         poll_submenu_mousemove(hwnd, &mx, &my);
 
-        int hover = hit_test_wide_panel(mx, my, 7);
-        if ((hover == 5 || hover == 6) && staged.renderer == VIDEO_RENDERER_SOFTWARE)
+        ngi_d3d9_set_gamma_preview(video_config_get_effective_gamma(&staged));
+
+        int hover = hit_test_wide_panel(mx, my, 8);
+        if ((hover == 5 || hover == 6 || hover == 7) && staged.renderer == VIDEO_RENDERER_SOFTWARE)
             hover = 0;
         G_MENU_HOVER = (DWORD)hover;
 
-        char rows[7][96];
+        char rows[8][96];
         format_resolution_row(&staged, rows[0], sizeof(rows[0]));
         format_aspect_row(&staged, rows[1], sizeof(rows[1]));
         format_mode_row(&staged, rows[2], sizeof(rows[2]));
         format_renderer_row(&staged, rows[3], sizeof(rows[3]));
         format_ssaa_row(&staged, rows[4], sizeof(rows[4]));
         format_fps_row(&staged, rows[5], sizeof(rows[5]));
-        lstrcpynA(rows[6], S_APPLY, sizeof(rows[6]));
-        const char *row_ptrs[7] = {
-            rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6]
+        format_gamma_row(&staged, rows[6], sizeof(rows[6]));
+        lstrcpynA(rows[7], S_APPLY, sizeof(rows[7]));
+        const char *row_ptrs[8] = {
+            rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], rows[7]
         };
 
         DWORD disabled_mask = (staged.renderer == VIDEO_RENDERER_SOFTWARE)
-            ? ((1u << 4) | (1u << 5))
+            ? ((1u << 4) | (1u << 5) | (1u << 6))
             : 0u;
-        draw_wide_panel_frame_ex(ngi, svrt, spr, anim, hover, S_CAT_VIDEO, row_ptrs, 7, disabled_mask);
+        draw_wide_panel_frame_ex(ngi, svrt, spr, anim, hover, S_CAT_VIDEO, row_ptrs, 8, disabled_mask);
         anim = (anim + 1) % 3;
         Sleep(80);
 
@@ -683,20 +703,20 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
             LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
             mx = (int)(short)LOWORD(glp);
             my = (int)(short)HIWORD(glp);
-            int crow = hit_test_wide_panel(mx, my, 7);
+            int crow = hit_test_wide_panel(mx, my, 8);
             if (crow == 11) {
                 running = FALSE;
-            } else if (crow >= 1 && crow <= 6) {
+            } else if (crow >= 1 && crow <= 7) {
                 step_settings_row(&staged, crow, +1);
-            } else if (crow == 7) {
+            } else if (crow == 8) {
                 apply_staged_video(&staged, ngi, svrt, &hwnd);
             }
         } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
             LPARAM glp = cursor_fix_phys_to_game(hwnd, msg.lParam);
             mx = (int)(short)LOWORD(glp);
             my = (int)(short)HIWORD(glp);
-            int crow = hit_test_wide_panel(mx, my, 7);
-            if (crow >= 1 && crow <= 6)
+            int crow = hit_test_wide_panel(mx, my, 8);
+            if (crow >= 1 && crow <= 7)
                 step_settings_row(&staged, crow, -1);
             else
                 running = FALSE;
@@ -708,7 +728,7 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
                     break;
                 } else if (kmsg.message == WM_KEYDOWN && (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
                     int dir = (kmsg.wParam == VK_RIGHT) ? +1 : -1;
-                    if (hover >= 1 && hover <= 6)
+                    if (hover >= 1 && hover <= 7)
                         step_settings_row(&staged, hover, dir);
                 }
             }
@@ -716,6 +736,8 @@ static void run_video_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
 
         poll_cd_music(hwnd);
     }
+
+    ngi_d3d9_set_gamma_preview(0);
 
     *pmx = mx;
     *pmy = my;
@@ -3066,6 +3088,8 @@ static void run_escape_menu_common(BOOL in_walk3d)
     NgiApi ngi;
     if (!load_ngi_api(&ngi))
         return;
+    if (!G_FONT_HI && !G_FONT_NORM)
+        return;
 
     settings_menu_patch_fonts();
 
@@ -3225,8 +3249,11 @@ static void run_escape_menu_common(BOOL in_walk3d)
 
         for (int b = 1; b <= 6; ++b) {
             void *font = (hover == b) ? G_FONT_HI : G_FONT_NORM;
+            if (!font)
+                font = G_FONT_NORM ? G_FONT_NORM : G_FONT_HI;
             int len = (int)strlen(btn_texts[b - 1]);
-            ngi.vrtTextOut(vrt, font, btn_texts[b - 1], len, m_cx[b - 1] - len * 3, m_ty[b - 1]);
+            if (font)
+                ngi.vrtTextOut(vrt, font, btn_texts[b - 1], len, m_cx[b - 1] - len * 3, m_ty[b - 1]);
         }
 
         ngi.vrtFlush(vrt);
@@ -3485,6 +3512,8 @@ static void __cdecl c_walk3d_escape_menu(void)
 
     NgiApi ngi;
     if (!load_ngi_api(&ngi))
+        return;
+    if (!G_FONT_HI && !G_FONT_NORM)
         return;
 
     typedef BOOL (WINAPI *FnSetCursorPos)(int, int);

@@ -25,7 +25,7 @@ static const VideoResolution g_video_resolutions[] = {
 
 static const int g_video_fps_options[] = { 0, 60, 90, 120, 144, 240 };
 
-static VideoConfig g_cfg = { 640, 480, VIDEO_ASPECT_4_3, VIDEO_MODE_WINDOWED, VIDEO_RENDERER_D3D9, 1, 0 };
+static VideoConfig g_cfg = { 640, 480, VIDEO_ASPECT_4_3, VIDEO_MODE_WINDOWED, VIDEO_RENDERER_D3D9, 1, 0, VIDEO_GAMMA_DEFAULT };
 static BOOL        g_init = FALSE;
 static BOOL        g_applying = FALSE;
 static BOOL        g_in_exclusive_fs = FALSE;
@@ -104,6 +104,10 @@ static void normalize_config(VideoConfig *cfg)
     }
     if (!valid_fps)
         cfg->fps_cap = 0;
+    if (cfg->gamma < VIDEO_GAMMA_MIN)
+        cfg->gamma = VIDEO_GAMMA_MIN;
+    else if (cfg->gamma > VIDEO_GAMMA_MAX)
+        cfg->gamma = VIDEO_GAMMA_MAX;
 }
 
 int video_config_get_fps_option_count(void)
@@ -135,6 +139,17 @@ int video_config_get_effective_fps(const VideoConfig *cfg)
         return 0;
     int idx = video_config_find_fps_index(cfg->fps_cap);
     return g_video_fps_options[idx];
+}
+
+int video_config_get_effective_gamma(const VideoConfig *cfg)
+{
+    if (!cfg || cfg->renderer == VIDEO_RENDERER_SOFTWARE)
+        return VIDEO_GAMMA_DEFAULT;
+    if (cfg->gamma < VIDEO_GAMMA_MIN)
+        return VIDEO_GAMMA_MIN;
+    if (cfg->gamma > VIDEO_GAMMA_MAX)
+        return VIDEO_GAMMA_MAX;
+    return cfg->gamma;
 }
 
 static void restore_exclusive_fs(void)
@@ -181,6 +196,7 @@ void video_config_init(void)
     loaded.renderer = (int)GetPrivateProfileIntA("Video",   "Renderer", VIDEO_RENDERER_D3D9, g_ini_path);
     loaded.ssaa     = (int)GetPrivateProfileIntA("Video",   "SSAA",     1,                   g_ini_path);
     loaded.fps_cap  = (int)GetPrivateProfileIntA("Video",   "FpsCap",   0,                   g_ini_path);
+    loaded.gamma    = (int)GetPrivateProfileIntA("Video",   "Gamma",    VIDEO_GAMMA_DEFAULT, g_ini_path);
     normalize_config(&loaded);
     g_cfg = loaded;
 }
@@ -215,6 +231,8 @@ void video_config_save(const VideoConfig *cfg)
     WritePrivateProfileStringA("Video", "SSAA", buf, g_ini_path);
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->fps_cap);
     WritePrivateProfileStringA("Video", "FpsCap", buf, g_ini_path);
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->gamma);
+    WritePrivateProfileStringA("Video", "Gamma", buf, g_ini_path);
 }
 
 void video_config_set(const VideoConfig *cfg)

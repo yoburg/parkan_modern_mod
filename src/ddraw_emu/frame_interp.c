@@ -276,6 +276,7 @@ static FiW3dCmd        *g_w3d_rec_cmds = NULL;
 static int              g_w3d_rec_cnt = 0, g_w3d_rec_cap = 0;
 static BOOL             g_w3d_rec_open = FALSE;
 static BOOL             g_w3d_rec_dirty = FALSE;
+static BOOL             g_w3d_rec_has_draw = FALSE;
 static Ngi3dCamSnapshot g_w3d_rec_cam;
 static Ngi3dCamSnapshot g_w3d_prev_cam, g_w3d_curr_cam;
 static FiQuat           g_w3d_q_prev, g_w3d_q_curr;
@@ -295,6 +296,10 @@ static FiSpaceObjSnap   g_sp_objs_prev[FI_MAX_SPACE_OBJS];
 static FiSpaceObjSnap   g_sp_objs_curr[FI_MAX_SPACE_OBJS];
 static float            g_sp_obj_delta[FI_MAX_SPACE_OBJS][3];
 static BOOL             g_sp_obj_delta_valid[FI_MAX_SPACE_OBJS];
+static float            g_sp_rot_prev[FI_MAX_SPACE_OBJS][2];
+static BOOL             g_sp_rot_prev_valid[FI_MAX_SPACE_OBJS];
+static float            g_sp_rot_curr[FI_MAX_SPACE_OBJS][2];
+static BOOL             g_sp_rot_curr_valid[FI_MAX_SPACE_OBJS];
 static FiQuat           g_sp_q_back = { 1.0f, 0.0f, 0.0f, 0.0f };
 static BOOL             g_sp_has_prev = FALSE;
 
@@ -592,12 +597,15 @@ void frame_interp_on_config_changed(void)
     g_active_mode = FI_MODE_NONE;
     g_w3d_rec_open = FALSE;
     g_w3d_rec_dirty = FALSE;
+    g_w3d_rec_has_draw = FALSE;
     g_w3d_has_prev = FALSE;
     g_vdelta_cnt = 0;
     g_rec_vdelta_cnt = 0;
     g_sp_rec_open = FALSE;
     g_sp_rec_dirty = FALSE;
     g_sp_has_prev = FALSE;
+    memset(g_sp_rot_prev_valid, 0, sizeof(g_sp_rot_prev_valid));
+    memset(g_sp_rot_curr_valid, 0, sizeof(g_sp_rot_curr_valid));
     g_sim_period_qpc = 0.0;
     LeaveCriticalSection(&g_fi_cs);
 }
@@ -610,12 +618,15 @@ void frame_interp_invalidate(void)
     g_active_mode = FI_MODE_NONE;
     g_w3d_rec_open = FALSE;
     g_w3d_rec_dirty = FALSE;
+    g_w3d_rec_has_draw = FALSE;
     g_w3d_has_prev = FALSE;
     g_vdelta_cnt = 0;
     g_rec_vdelta_cnt = 0;
     g_sp_rec_open = FALSE;
     g_sp_rec_dirty = FALSE;
     g_sp_has_prev = FALSE;
+    memset(g_sp_rot_prev_valid, 0, sizeof(g_sp_rot_prev_valid));
+    memset(g_sp_rot_curr_valid, 0, sizeof(g_sp_rot_curr_valid));
     g_sim_period_qpc = 0.0;
     LeaveCriticalSection(&g_fi_cs);
 }
@@ -650,7 +661,7 @@ BOOL frame_interp_w3d_is_recording(void)
 
 BOOL frame_interp_w3d_has_pending_rec(void)
 {
-    return g_fi_cs_init && g_w3d_rec_dirty;
+    return g_fi_cs_init && g_w3d_rec_dirty && g_w3d_rec_has_draw;
 }
 
 void frame_interp_w3d_begin_rec(const void *vrt, int rt_w, int rt_h, int lo_w, int lo_h)
@@ -661,7 +672,8 @@ void frame_interp_w3d_begin_rec(const void *vrt, int rt_w, int rt_h, int lo_w, i
     g_rec_vpool_cnt = 0;
     g_rec_vdelta_cnt = 0;
     g_w3d_rec_open = TRUE;
-    g_w3d_rec_dirty = TRUE;
+    g_w3d_rec_dirty = FALSE;
+    g_w3d_rec_has_draw = FALSE;
     ngi_3d_snapshot_cam(vrt, &g_w3d_rec_cam);
     g_rt_w = rt_w;
     g_rt_h = rt_h;
@@ -677,14 +689,16 @@ void frame_interp_w3d_record_clear(const void *vrt, int color_idx, uint32_t z_bi
         return;
     ensure_init();
     EnterCriticalSection(&g_fi_cs);
-    if (!g_w3d_rec_open) {
+    if (!g_w3d_rec_open || !g_w3d_rec_has_draw) {
         g_w3d_rec_cnt = 0;
         g_rec_vpool_cnt = 0;
         g_rec_vdelta_cnt = 0;
         g_w3d_rec_open = TRUE;
+        g_w3d_rec_has_draw = FALSE;
         ngi_3d_snapshot_cam(vrt, &g_w3d_rec_cam);
     }
-    g_w3d_rec_dirty = TRUE;
+    /* Одиночный clear без 3D-примитивов не помечаем как dirty, чтобы при межзонном
+       переходе или паузе g_rt3d_tex сохранял предыдущий валидный 3D-кадр. */
     g_rt_w = rt_w;
     g_rt_h = rt_h;
     g_lo_w = lo_w;
@@ -737,9 +751,9 @@ void frame_interp_w3d_record_primitive(const void *vrt, const void *verts, int n
         g_rec_vpool_cnt = 0;
         g_rec_vdelta_cnt = 0;
         g_w3d_rec_open = TRUE;
+        g_w3d_rec_has_draw = FALSE;
         ngi_3d_snapshot_cam(vrt, &g_w3d_rec_cam);
     }
-    g_w3d_rec_dirty = TRUE;
     g_rt_w = rt_w;
     g_rt_h = rt_h;
     g_lo_w = lo_w;
@@ -796,6 +810,8 @@ void frame_interp_w3d_record_primitive(const void *vrt, const void *verts, int n
                     if (has_delta)
                         memcpy(cmd->delta, delta, sizeof(delta));
                     cmd->u.spr.draw = draw;
+                    g_w3d_rec_has_draw = TRUE;
+                    g_w3d_rec_dirty = TRUE;
                 }
             } else if (draw.kind == NGI_REC_POLY || draw.kind == NGI_REC_TRILIST) {
                 int first = push_rec_verts(scratch, draw.vert_count);
@@ -828,6 +844,8 @@ void frame_interp_w3d_record_primitive(const void *vrt, const void *verts, int n
                             g_vdelta_buf[g_vdelta_act_idx ^ 1][vdi] = *opt_vert_deltas;
                             cmd->u.poly.vdelta_idx = vdi;
                         }
+                        g_w3d_rec_has_draw = TRUE;
+                        g_w3d_rec_dirty = TRUE;
                     }
                 }
             }
@@ -1025,8 +1043,15 @@ BOOL frame_interp_w3d_commit_and_render(HWND hwnd, int rt_w, int rt_h, int lo_w,
 
     ensure_init();
     EnterCriticalSection(&g_fi_cs);
+    if (!g_w3d_rec_has_draw) {
+        g_w3d_rec_open = FALSE;
+        g_w3d_rec_dirty = FALSE;
+        LeaveCriticalSection(&g_fi_cs);
+        return FALSE;
+    }
     g_w3d_rec_open = FALSE;
     g_w3d_rec_dirty = FALSE;
+    g_w3d_rec_has_draw = FALSE;
     refresh_target_period_locked();
 
     LARGE_INTEGER now_qpc;
@@ -1742,12 +1767,13 @@ static void render_space_scene_locked(float alpha)
 {
     FiMat3 R_sub;
     BOOL use_interp = (g_sp_has_prev && alpha < 0.9999f);
+    float t_interp = 1.0f;
     float u = 0.0f;
     if (use_interp) {
-        float t = (alpha < 0.0f) ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
-        u = 1.0f - t;
+        t_interp = (alpha < 0.0f) ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+        u = 1.0f - t_interp;
         FiQuat q_id = { 1.0f, 0.0f, 0.0f, 0.0f };
-        FiQuat q_sub = quat_slerp(g_sp_q_back, q_id, t);
+        FiQuat q_sub = quat_slerp(g_sp_q_back, q_id, t_interp);
         quat_to_mat3(q_sub, &R_sub);
     }
 
@@ -1825,12 +1851,12 @@ static void render_space_scene_locked(float alpha)
                 double cy_hi = ((double)c->u.bb.center_y + 0.5) * sy - 0.5;
                 double sx_c = cx_hi + (double)px * (f_hi / (double)pz);
                 double sy_c = cy_hi + (double)py * (f_hi / (double)pz) + (double)c->u.bb.shake_y * sy;
-                int r_hi = (int)floor((double)c->u.bb.radius * (f_hi / (double)dist) + 0.5);
-                if (r_hi < 1) r_hi = 1;
-                hx = (float)(int)floor(sx_c - (double)r_hi + 0.5);
-                hy = (float)(int)floor(sy_c - (double)r_hi + 0.5);
-                hw = (float)(2 * r_hi + 1);
-                hh = (float)(2 * r_hi + 1);
+                double r_hi_d = (double)c->u.bb.radius * (f_hi / (double)dist);
+                if (r_hi_d < 1.0) r_hi_d = 1.0;
+                hx = (float)(sx_c - r_hi_d);
+                hy = (float)(sy_c - r_hi_d);
+                hw = (float)(2.0 * r_hi_d + 1.0);
+                hh = (float)(2.0 * r_hi_d + 1.0);
                 ok_pt = TRUE;
             }
             if (!ok_pt) {
@@ -1844,10 +1870,50 @@ static void render_space_scene_locked(float alpha)
             }
             if (c->u.bb.flip_w) hw = -hw;
             if (c->u.bb.flip_h) hh = -hh;
+            const float *rot_use = NULL;
+            float rot_interp[2];
+            if (c->u.bb.has_rot) {
+                rot_interp[0] = c->u.bb.rot_vec2[0];
+                rot_interp[1] = c->u.bb.rot_vec2[1];
+                if (use_interp) {
+                    int oid = c->u.bb.obj_idx;
+                    BOOL used_prev = FALSE;
+                    if (oid >= 0 && oid < FI_MAX_SPACE_OBJS && g_sp_rot_prev_valid[oid]) {
+                        float r0p = g_sp_rot_prev[oid][0];
+                        float r1p = g_sp_rot_prev[oid][1];
+                        float r0c = rot_interp[0];
+                        float r1c = rot_interp[1];
+                        float dot = r0p * r0c + r1p * r1c;
+                        float crs = r0p * r1c - r1p * r0c;
+                        float dth = atan2f(crs, dot);
+                        if (fabsf(dth) < 0.7f) {
+                            float a = dth * t_interp;
+                            float ca = cosf(a), sa = sinf(a);
+                            rot_interp[0] = r0p * ca - r1p * sa;
+                            rot_interp[1] = r0p * sa + r1p * ca;
+                            used_prev = TRUE;
+                        }
+                    }
+                    if (!used_prev) {
+                        /* Фолбэк (первый тик видимости или скачок фазы): крутим на угол крена R_sub */
+                        float roll_b = atan2f(R_sub.m[3], R_sub.m[0]);
+                        float cb = cosf(roll_b), sb = sinf(roll_b);
+                        float r0c = rot_interp[0], r1c = rot_interp[1];
+                        rot_interp[0] = r0c * cb + r1c * sb;
+                        rot_interp[1] = -r0c * sb + r1c * cb;
+                    }
+                    float rlen = sqrtf(rot_interp[0] * rot_interp[0] + rot_interp[1] * rot_interp[1]);
+                    if (rlen > 1e-6f) {
+                        rot_interp[0] /= rlen;
+                        rot_interp[1] /= rlen;
+                    }
+                }
+                rot_use = rot_interp;
+            }
             ngi_3d_replay_ngb_quad(&c->cam, c->u.bb.ngb, c->u.bb.raw_dim,
                                    hx, hy, hw, hh,
                                    c->u.bb.frame_idx,
-                                   c->u.bb.has_rot ? c->u.bb.rot_vec2 : NULL,
+                                   rot_use,
                                    g_rt_w, g_rt_h, g_lo_w, g_lo_h, c->u.bb.use_fade);
         } else if (c->kind == FI_SP_CMD_POLY) {
             int nv = c->u.poly.vert_count;
@@ -2063,6 +2129,23 @@ BOOL frame_interp_space_commit_and_render(HWND hwnd, int rt_w, int rt_h, int lo_
         memcpy(g_sp_stars_prev, g_sp_stars_curr, sizeof(g_sp_stars_prev));
         g_sp_num_stars_prev = g_sp_num_stars_curr;
         memcpy(g_sp_objs_prev, g_sp_objs_curr, sizeof(g_sp_objs_prev));
+        memcpy(g_sp_rot_prev, g_sp_rot_curr, sizeof(g_sp_rot_prev));
+        memcpy(g_sp_rot_prev_valid, g_sp_rot_curr_valid, sizeof(g_sp_rot_prev_valid));
+    } else {
+        memset(g_sp_rot_prev_valid, 0, sizeof(g_sp_rot_prev_valid));
+    }
+
+    memset(g_sp_rot_curr_valid, 0, sizeof(g_sp_rot_curr_valid));
+    for (int i = 0; i < g_sp_cnt; ++i) {
+        const FiSpaceCmd *c = &g_sp_cmds[i];
+        if (c->kind == FI_SP_CMD_BILLBOARD && c->u.bb.has_rot) {
+            int oid = c->u.bb.obj_idx;
+            if (oid >= 0 && oid < FI_MAX_SPACE_OBJS) {
+                g_sp_rot_curr[oid][0] = c->u.bb.rot_vec2[0];
+                g_sp_rot_curr[oid][1] = c->u.bb.rot_vec2[1];
+                g_sp_rot_curr_valid[oid] = TRUE;
+            }
+        }
     }
 
     snapshot_space_curr_state_locked();
@@ -2133,16 +2216,38 @@ BOOL frame_interp_space_commit_and_render(HWND hwnd, int rt_w, int rt_h, int lo_
 
 void frame_interp_tick(HWND hwnd)
 {
-    if (!g_fi_cs_init || g_reentering || g_active_mode == FI_MODE_NONE)
-        return;
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || !IsWindowVisible(hwnd))
         return;
-    if (settings_menu_is_active() || energy_wheel_is_active())
+    if (settings_menu_is_active())
         return;
 
     VideoConfig cfg;
     video_config_get(&cfg);
-    if (video_config_get_effective_fps(&cfg) <= 0)
+    int eff_fps = video_config_get_effective_fps(&cfg);
+    if (eff_fps <= 0) {
+        /* В режиме «Как скорость игры» (D3D9) обновляем подсветку колеса без блокировки WM_MOUSEMOVE */
+        if (energy_wheel_is_active() && ngi_d3d9_has_frame_3d() && !ngi_d3d9_in_scene_3d() &&
+            energy_wheel_consume_dirty()) {
+            static LARGE_INTEGER s_last_wheel_qpc = { 0 };
+            LARGE_INTEGER now_w;
+            QueryPerformanceCounter(&now_w);
+            if (g_qpc_freq.QuadPart == 0)
+                QueryPerformanceFrequency(&g_qpc_freq);
+            if (g_qpc_freq.QuadPart > 0 &&
+                (s_last_wheel_qpc.QuadPart == 0 ||
+                 (double)(now_w.QuadPart - s_last_wheel_qpc.QuadPart) >= (double)g_qpc_freq.QuadPart / 60.0)) {
+                s_last_wheel_qpc = now_w;
+                RECT vp;
+                video_config_get_viewport(hwnd, &vp);
+                ngi_d3d9_present_3d_reuse_ui(hwnd, &vp);
+            } else {
+                energy_wheel_mark_dirty();
+            }
+        }
+        return;
+    }
+
+    if (!g_fi_cs_init || g_reentering || g_active_mode == FI_MODE_NONE)
         return;
 
     LARGE_INTEGER now_qpc;

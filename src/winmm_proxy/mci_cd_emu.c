@@ -393,6 +393,12 @@ static DWORD WINAPI play_thread_proc(LPVOID param)
             break;
         }
 
+        EnterCriticalSection(&g_cs);
+        BOOL is_paused = (g_mode == MCI_MODE_PAUSE);
+        LeaveCriticalSection(&g_cs);
+        if (is_paused)
+            continue;
+
         LONG cur_vol = audio_engine_get_music_volume_db();
         if (cur_vol != last_vol) {
             IDirectSoundBuffer_SetVolume(dsb, cur_vol);
@@ -428,6 +434,8 @@ static DWORD WINAPI play_thread_proc(LPVOID param)
     }
 
     EnterCriticalSection(&g_cs);
+    BOOL should_notify = (!stopped && g_mode == MCI_MODE_PLAY);
+    HWND notify_target = g_notify_hwnd;
     g_dsb = NULL;
     if (!stopped)
         g_mode = MCI_MODE_STOP;
@@ -448,8 +456,8 @@ static DWORD WINAPI play_thread_proc(LPVOID param)
     if (com_init && pCoUninit)
         pCoUninit();
 
-    if (!stopped && notify && IsWindow(notify))
-        PostMessageA(notify, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, VIRTUAL_CD_DEVICE_ID);
+    if (should_notify && notify_target && IsWindow(notify_target))
+        PostMessageA(notify_target, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, VIRTUAL_CD_DEVICE_ID);
     return 0;
 }
 
@@ -609,14 +617,27 @@ MCIERROR WINAPI mci_cd_send_command_a(MCIDEVICEID id, UINT msg, DWORD_PTR flags,
                 if (flags & MCI_NOTIFY)
                     notify = (HWND)(DWORD_PTR)pl->dwCallback;
             }
+            if (!(flags & MCI_FROM)) {
+                EnterCriticalSection(&g_cs);
+                if (g_mode == MCI_MODE_PAUSE && g_thread != NULL) {
+                    g_notify_hwnd = notify;
+                    g_mode = MCI_MODE_PLAY;
+                    if (g_dsb != NULL)
+                        IDirectSoundBuffer_Play(g_dsb, 0, 0, DSBPLAY_LOOPING);
+                    LeaveCriticalSection(&g_cs);
+                    return 0;
+                }
+                LeaveCriticalSection(&g_cs);
+            }
             start_playback(track, notify);
             return 0;
         }
 
         case MCI_PAUSE:
             EnterCriticalSection(&g_cs);
-            if (g_dsb && g_mode == MCI_MODE_PLAY) {
-                IDirectSoundBuffer_Stop(g_dsb);
+            if (g_mode == MCI_MODE_PLAY) {
+                if (g_dsb)
+                    IDirectSoundBuffer_Stop(g_dsb);
                 g_mode = MCI_MODE_PAUSE;
             }
             LeaveCriticalSection(&g_cs);

@@ -10,6 +10,8 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
+#include <dsound.h>
 #include <intrin.h>
 #include <math.h>
 #include <stdint.h>
@@ -18,13 +20,18 @@
 #include "walk3d_16x9_art.h"
 #include "walk3d_21x9_art.h"
 #include "walk3d_hires.h"
+#include "walk3d_door_fix.h"
+#include "gameplay_fixes.h"
 #include "cockpit_16x9.h"
 #include "video_config.h"
+#include "frame_interp.h"
 #include "game_ver.h"
 
+extern HWND ddraw_emu_get_hwnd(void);
 extern void ddraw_emu_clear_primary_rect(int x, int y, int w, int h);
 extern void ddraw_emu_set_defer_present(BOOL defer);
 extern BOOL ddraw_emu_get_defer_present(void);
+extern void ddraw_emu_refresh_present(void);
 extern void settings_menu_patch_font_glyph_color(void *font_ptr, BYTE ch, BYTE bad_color);
 
 static void *g_patched_w3d_fonts[8];
@@ -33,6 +40,7 @@ static int   g_patched_w3d_font_cnt = 0;
 /* --- RVA глобальных переменных и функций WALK3D.DLL (от ImageBase) --- */
 #define W3D_RVA_CFG_W            WR(0x03B2FCu)
 #define W3D_RVA_CFG_H            WR(0x03B300u)
+#define W3D_RVA_FIRST_FRAME      WR(0x03B2B0u)
 #define W3D_RVA_HELMET_MODE      WR(0x03B2B4u)
 #define W3D_RVA_HDC              WR(0x066864u)
 #define W3D_RVA_VRT_WEAPON       WR(0x0678E4u)
@@ -49,10 +57,16 @@ static int   g_patched_w3d_font_cnt = 0;
 #define W3D_RVA_VRT_ENERGY       WR(0x11F814u)
 #define W3D_RVA_VRT_3D           WR(0x11F85Cu)
 #define W3D_RVA_CORNER_BOTTOM    WR(0x11F998u)
+#define W3D_RVA_AMMO_ARRAY       WR(0x11F9B8u)
 #define W3D_RVA_MAX_ENERGY       WR(0x11FAD4u)
+#define W3D_RVA_WEP_MAX_AMMO     WR(0x0F5EB4u)
 #define W3D_RVA_CORNER_TOP       WR(0x159CC8u)
+#define W3D_RVA_CUR_WEAPON       WR(0x15ACD4u)
+#define W3D_RVA_AMMO_BAR_LEVEL   WR(0x15ACDCu)
 #define W3D_RVA_VRT_TOPMSG       WR(0x15D150u)
+#define W3D_RVA_CUR_ZONE         WR(0x1639ACu)
 #define W3D_RVA_PAUSED           WR(0x163A78u)
+#define W3D_RVA_GATE0_SND        WR(0x163BDCu)
 
 #define W3D_RVA_VRT_SET_TRANSP   WR(0x16645Cu)
 #define W3D_RVA_IAT_VRTUNBIND    WR(0x166464u)
@@ -71,11 +85,21 @@ static int   g_patched_w3d_font_cnt = 0;
 #define W3D_RVA_TERM_CALL_LOAD   WR(0x006238u)
 #define W3D_RVA_TERM_CALL_EXIT   WR(0x006499u)
 #define W3D_RVA_HELP_RIGHT_IMM   WR(0x0082F9u)
+#define W3D_RVA_CALL_LEVEL_INIT  WR(0x017A8Eu)
+#define W3D_RVA_FN_LEVEL_INIT    WR(0x01CF60u)
 #define W3D_RVA_INIT_VP_DETOUR   WR(0x01D3EEu)
 #define W3D_RVA_INIT_VP_CONT     WR(0x01D3F4u)
+#define W3D_RVA_FAST_AMMO_MOV    WR(0x01F030u)
+#define W3D_RVA_CALL_GATE0_STOP  WR(0x01F055u)
+#define W3D_RVA_FN_SND_STOP      WR(0x02D050u)
 #define W3D_RVA_DRAW_HELMET_HUD  WR(0x0252B0u)
+#define W3D_RVA_DRAW_HUD_FN      WR(0x0253F0u)
 #define W3D_RVA_REBUILD_VP       WR(0x029A60u)
 #define W3D_RVA_REBUILD_VP_CONT  WR(0x029A69u)
+#define W3D_RVA_BOOT_HUD_CALL    WR(0x02AE11u)
+#define W3D_RVA_RET_TERM_RETREAT WR(0x01ACFEu)
+#define W3D_RVA_RET_APPROACH     WR(0x027319u)
+#define W3D_RVA_RET_SHIELD_RET   WR(0x02BB4Fu)
 
 #define W3D_RVA_TERM_BG_NGBS     WR(0x04B968u)
 #define W3D_RVA_TERM_ANIMS       WR(0x04BCA8u)
@@ -185,6 +209,19 @@ static FnVrtPutDib   real_vrtPutDib       = NULL;
 static FnTermHelper  real_term_enter      = NULL;
 static FnTermHelper  real_term_load       = NULL;
 static FnTermHelper  real_term_exit       = NULL;
+typedef void  (__cdecl   *FnSndStop)(void *snd_obj);
+static FnTermHelper  real_level_init      = NULL;
+static FnSndStop     real_gate0_stop      = NULL;
+static BOOL          g_in_gate0_wait      = FALSE;
+static BOOL          g_gate0_active       = FALSE;
+static BOOL          g_gate0_skipped      = FALSE;
+static BOOL          g_gate0_anim_ran     = FALSE;
+static int           g_gate0_step         = 0;
+static DWORD         g_gate0_start_ms     = 0;
+static DWORD         g_gate0_total_ms     = 0;
+static void         *g_gate0_snd_obj      = NULL;
+static LARGE_INTEGER g_approach_qpc_freq  = { 0 };
+static LONGLONG      g_approach_next_qpc  = 0;
 
 /* Кэш исходных (4:3) координат NGB-спрайтов шлема (всего 1 + 37 + 55 = 93 макс.) */
 #define MAX_TRACKED_NGBS 112
@@ -291,12 +328,21 @@ static void reset_session_caches(void)
     g_c4_cached_w = 0;
     g_head43_valid = FALSE;
     g_in_terminal = FALSE;
+    g_in_gate0_wait = FALSE;
+    g_gate0_active = FALSE;
+    g_gate0_skipped = FALSE;
+    g_gate0_anim_ran = FALSE;
+    g_gate0_step = 0;
+    g_gate0_start_ms = 0;
+    g_gate0_total_ms = 0;
+    g_gate0_snd_obj = NULL;
+    g_approach_next_qpc = 0;
     reset_terminal_caches();
 }
 
 int walk3d_16x9_get_surface_w(void)
 {
-    if (!g_active)
+    if (!g_active || g_in_gate0_wait)
         return 640;
     VideoConfig cfg;
     video_config_get(&cfg);
@@ -1417,8 +1463,8 @@ static void *__stdcall hook_walk3d_vrtBind(HDC hdc, int x, int y, int w, int h, 
     BOOL wide = (target_w > 640);
 
     /* Полноэкранный временный буфер шлема (100251F1 / 100252F2) или чёрной очистки (10029DE4) */
-    if (wide && flags == 0 && x == 0 && y == 0 && w == 640 && h == 480) {
-        void *vrt = real_vrtBind(hdc, 0, 0, target_w, COCKPIT_16X9_H, 0);
+    if (flags == 0 && x == 0 && y == 0 && w == 640 && h == 480) {
+        void *vrt = real_vrtBind(hdc, 0, 0, wide ? target_w : 640, COCKPIT_16X9_H, 0);
         if (vrt)
             g_temp_helmet_vrt = vrt;
         return vrt;
@@ -1516,8 +1562,85 @@ static void draw_helmet_hud_jul97(void)
     pFree(head);
 }
 
+typedef MMRESULT (WINAPI *FnTimePeriod)(UINT);
+static FnTimePeriod g_pTimeBeginPeriod = NULL;
+static FnTimePeriod g_pTimeEndPeriod   = NULL;
+static BOOL         g_time_api_inited  = FALSE;
+
+static void walk3d_ensure_time_api(void)
+{
+    if (g_time_api_inited)
+        return;
+    g_time_api_inited = TRUE;
+    HMODULE hm = GetModuleHandleA("winmm.dll");
+    if (!hm)
+        hm = LoadLibraryA("winmm.dll");
+    if (hm) {
+        g_pTimeBeginPeriod = (FnTimePeriod)GetProcAddress(hm, "timeBeginPeriod");
+        g_pTimeEndPeriod   = (FnTimePeriod)GetProcAddress(hm, "timeEndPeriod");
+    }
+}
+
+/*
+ * Ограничение скорости анимаций подхода к терминалам и станции восстановления щитов
+ * (20 шагов в 10026E60 -> ~0.65с) и обратного отхода (11 и 15 шагов в том же темпе ~31 к/с).
+ * При активном D3D9 High-FPS прокачиваем frame_interp_tick для плавного движения камеры.
+ */
+static void walk3d_pace_approach_step(double step_ms)
+{
+    if (g_approach_qpc_freq.QuadPart == 0)
+        QueryPerformanceFrequency(&g_approach_qpc_freq);
+    if (g_approach_qpc_freq.QuadPart <= 0) {
+        Sleep((DWORD)(step_ms + 0.5));
+        return;
+    }
+
+    LONGLONG step_qpc = (LONGLONG)(step_ms * (double)g_approach_qpc_freq.QuadPart / 1000.0 + 0.5);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    if (g_approach_next_qpc == 0 ||
+        now.QuadPart - g_approach_next_qpc > step_qpc * 3 ||
+        g_approach_next_qpc - now.QuadPart > step_qpc * 3) {
+        g_approach_next_qpc = now.QuadPart + step_qpc;
+    } else {
+        g_approach_next_qpc += step_qpc;
+    }
+
+    walk3d_ensure_time_api();
+    HWND hwnd = ddraw_emu_get_hwnd();
+    BOOL interp = frame_interp_is_enabled();
+    if (g_pTimeBeginPeriod)
+        g_pTimeBeginPeriod(1);
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        LONGLONG rem = g_approach_next_qpc - now.QuadPart;
+        if (rem <= 0)
+            break;
+        if (interp && hwnd)
+            frame_interp_tick(hwnd);
+        double rem_ms = (double)rem * 1000.0 / (double)g_approach_qpc_freq.QuadPart;
+        if (rem_ms > 2.0)
+            Sleep(1);
+        else
+            SwitchToThread();
+    }
+    if (g_pTimeEndPeriod)
+        g_pTimeEndPeriod(1);
+}
+
 static void __stdcall hook_walk3d_vrtFlush(void *vrt)
 {
+    uintptr_t ret = (uintptr_t)_ReturnAddress();
+
+    if (g_wbase && vrt != NULL) {
+        void **pp_vrt3d = (void **)(g_wbase + W3D_RVA_VRT_3D);
+        if (is_committed(pp_vrt3d) && vrt == *pp_vrt3d &&
+            walk3d_door_fix_consume_skip_empty_flush()) {
+            return;
+        }
+    }
+
     /* Первый кадр в режиме шлема (1002521D пропускает head.lib#1 при 0,0): принудительно рисуем широкий шлем */
     int target_w = walk3d_16x9_get_surface_w();
     if (target_w > 640 && !g_in_terminal && !g_first_helmet_drawn && g_wbase && vrt != NULL) {
@@ -1535,16 +1658,24 @@ static void __stdcall hook_walk3d_vrtFlush(void *vrt)
         }
     }
 
-    walk3d_hires_on_vrt_flush(vrt);
+    if (vrt != g_temp_helmet_vrt)
+        walk3d_hires_on_vrt_flush(vrt);
     BOOL defer = FALSE;
     if (g_wbase && vrt != NULL && walk3d_hires_is_mid_frame()) {
         void **pp_vrt3d  = (void **)(g_wbase + W3D_RVA_VRT_3D);
+        void **pp_left   = (void **)(g_wbase + W3D_RVA_VRT_LEFT);
+        void **pp_right  = (void **)(g_wbase + W3D_RVA_VRT_RIGHT);
+        void **pp_status = (void **)(g_wbase + W3D_RVA_VRT_STATUS);
         void **pp_energy = (void **)(g_wbase + W3D_RVA_VRT_ENERGY);
         void **pp_topmsg = (void **)(g_wbase + W3D_RVA_VRT_TOPMSG);
         void **pp_weapon = (void **)(g_wbase + W3D_RVA_VRT_WEAPON);
         if (is_committed(pp_vrt3d) && vrt != *pp_vrt3d &&
-            ((is_committed(pp_energy) && vrt == *pp_energy) ||
-             (is_committed(pp_topmsg) && vrt == *pp_topmsg) ||
+            ((g_temp_helmet_vrt && vrt == g_temp_helmet_vrt) ||
+             (is_committed(pp_left)   && vrt == *pp_left)    ||
+             (is_committed(pp_right)  && vrt == *pp_right)   ||
+             (is_committed(pp_status) && vrt == *pp_status)  ||
+             (is_committed(pp_energy) && vrt == *pp_energy)  ||
+             (is_committed(pp_topmsg) && vrt == *pp_topmsg)  ||
              (is_committed(pp_weapon) && vrt == *pp_weapon))) {
             defer = TRUE;
         }
@@ -1556,6 +1687,13 @@ static void __stdcall hook_walk3d_vrtFlush(void *vrt)
         real_vrtFlush(vrt);
     if (defer)
         ddraw_emu_set_defer_present(prev_defer);
+
+    if (g_wbase && !defer &&
+        (ret == g_wbase + W3D_RVA_RET_APPROACH ||
+         ret == g_wbase + W3D_RVA_RET_TERM_RETREAT ||
+         ret == g_wbase + W3D_RVA_RET_SHIELD_RET)) {
+        walk3d_pace_approach_step(32.5);
+    }
 }
 
 static int __stdcall hook_walk3d_vrtRectangle(void *vrt, int color, int x0, int y0, int x1, int y1)
@@ -1833,6 +1971,7 @@ static int __cdecl hook_terminal_load(void)
 {
     int ret = real_term_load ? real_term_load() : 0;
     snapshot_and_sync_terminal_layout(walk3d_16x9_get_surface_w());
+    gameplay_fixes_sync_planet_terminal();
     return ret;
 }
 
@@ -1957,6 +2096,223 @@ static BOOL patch_call_e8(uintptr_t wbase, DWORD call_rva, DWORD expected_target
     return TRUE;
 }
 
+static int compute_walk3d_ammo_bar_level(void)
+{
+    if (!g_wbase)
+        return 15;
+    const int *p_wep = (const int *)(g_wbase + W3D_RVA_CUR_WEAPON);
+    if (!is_committed(p_wep))
+        return 15;
+    int cur_wep = *p_wep;
+    if (cur_wep < 1 || cur_wep > 3)
+        return 15;
+    const int *p_ammo = (const int *)(g_wbase + W3D_RVA_AMMO_ARRAY + (size_t)cur_wep * 4u);
+    const int *p_max  = (const int *)(g_wbase + W3D_RVA_WEP_MAX_AMMO + (size_t)cur_wep * 0x24u);
+    if (!is_committed(p_ammo) || !is_committed(p_max))
+        return 15;
+    int ammo = *p_ammo;
+    int max_ammo = *p_max;
+    if (max_ammo <= 0 || ammo <= 0)
+        return 0;
+    int lvl = (int)(0.5f + 15.0f * (float)ammo / (float)max_ammo);
+    if (lvl < 0) lvl = 0;
+    if (lvl > 15) lvl = 15;
+    return lvl;
+}
+
+static BOOL walk3d_is_sound_obj_playing(const void *snd_obj)
+{
+    if (!snd_obj || !is_committed(snd_obj))
+        return FALSE;
+    int count = *(const int *)((const BYTE *)snd_obj + 0x08);
+    if (count <= 0 || count > 32)
+        return FALSE;
+    const BYTE *base = (const BYTE *)snd_obj + 0x10;
+    if (!is_committed(base))
+        return FALSE;
+    for (int i = 0; i < count; ++i) {
+        IDirectSoundBuffer *dsb = ((IDirectSoundBuffer *const *)base)[i];
+        if (!dsb || !is_committed(dsb) || !is_committed(dsb->lpVtbl))
+            continue;
+        DWORD status = 0;
+        if (SUCCEEDED(dsb->lpVtbl->GetStatus(dsb, &status)) && (status & DSBSTATUS_PLAYING))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static DWORD walk3d_get_sound_obj_duration_ms(const void *snd_obj)
+{
+    if (!snd_obj || !is_committed(snd_obj))
+        return 3000u;
+    int count = *(const int *)((const BYTE *)snd_obj + 0x08);
+    if (count <= 0 || count > 32)
+        return 3000u;
+    const BYTE *base = (const BYTE *)snd_obj + 0x10;
+    if (!is_committed(base))
+        return 3000u;
+    IDirectSoundBuffer *dsb = ((IDirectSoundBuffer *const *)base)[0];
+    if (!dsb || !is_committed(dsb) || !is_committed(dsb->lpVtbl))
+        return 3000u;
+
+    DSBCAPS caps;
+    ZeroMemory(&caps, sizeof(caps));
+    caps.dwSize = sizeof(caps);
+    WAVEFORMATEX wfx;
+    ZeroMemory(&wfx, sizeof(wfx));
+    if (SUCCEEDED(dsb->lpVtbl->GetCaps(dsb, &caps)) &&
+        SUCCEEDED(dsb->lpVtbl->GetFormat(dsb, &wfx, sizeof(wfx), NULL)) &&
+        caps.dwBufferBytes > 0 && wfx.nAvgBytesPerSec > 0) {
+        DWORD ms = (DWORD)(((uint64_t)caps.dwBufferBytes * 1000ull) / (uint64_t)wfx.nAvgBytesPerSec);
+        if (ms < 1200u) ms = 1200u;
+        if (ms > 5000u) ms = 5000u;
+        return ms;
+    }
+    return 3000u;
+}
+
+/* Опрос сообщений пропуска (ESC / Пробел / клик ЛКМ — аналогично PARKAN.EXE 0x0041EC40) */
+static BOOL walk3d_gate0_poll_skip(void)
+{
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0x0100u, 0x0108u, PM_REMOVE)) {
+        if ((msg.wParam == VK_ESCAPE || msg.wParam == VK_SPACE) &&
+            ((msg.lParam & 0x80000000L) != 0 || msg.message == WM_KEYUP)) {
+            return TRUE;
+        }
+    }
+    while (PeekMessageA(&msg, NULL, 0x0200u, 0x0209u, PM_REMOVE)) {
+        if (msg.message == WM_LBUTTONUP)
+            return TRUE;
+    }
+    while (PeekMessageA(&msg, NULL, 0, 0x00FFu, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage((int)msg.wParam);
+            return TRUE;
+        }
+        if (msg.message == WM_PAINT) {
+            ValidateRect(msg.hwnd, NULL);
+            ddraw_emu_refresh_present();
+        } else {
+            DispatchMessageA(&msg);
+        }
+    }
+    return FALSE;
+}
+
+static void (__cdecl *real_walk3d_draw_hud)(void) = NULL;
+
+static void __cdecl hook_walk3d_boot_draw_hud(void)
+{
+    /*
+     * 15-шаговая анимация заполнения левого/правого баров и проявления HUD шлема (1002AD00)
+     * в оригинале шла синхронно с фразой GATE0.WAV / GATE0E.WAV ("Производится монтаж
+     * боевого костюма"). Равномерно распределяем 15 шагов на длительность фразы с пропуском.
+     */
+    if (g_gate0_active && !g_gate0_skipped) {
+        g_gate0_anim_ran = TRUE;
+        int step = g_gate0_step++;
+        if (step >= 1 && step < 15 && g_gate0_snd_obj) {
+            DWORD target_ms = g_gate0_start_ms +
+                (DWORD)(((uint64_t)step * (uint64_t)g_gate0_total_ms) / 15ull);
+            while ((LONG)(GetTickCount() - target_ms) < 0) {
+                if (!walk3d_is_sound_obj_playing(g_gate0_snd_obj))
+                    break;
+                if (walk3d_gate0_poll_skip()) {
+                    g_gate0_skipped = TRUE;
+                    break;
+                }
+                Sleep(10);
+            }
+        }
+    }
+
+    if (g_wbase) {
+        int *p_bar = (int *)(g_wbase + W3D_RVA_AMMO_BAR_LEVEL);
+        if (is_committed(p_bar)) {
+            int max_lvl = compute_walk3d_ammo_bar_level();
+            if (*p_bar > max_lvl)
+                *p_bar = max_lvl;
+        }
+    }
+    if (real_walk3d_draw_hud)
+        real_walk3d_draw_hud();
+}
+
+static void __cdecl hook_walk3d_fast_ammo_init(void)
+{
+    if (g_wbase) {
+        int *p_bar = (int *)(g_wbase + W3D_RVA_AMMO_BAR_LEVEL);
+        if (is_committed(p_bar))
+            *p_bar = compute_walk3d_ammo_bar_level();
+    }
+}
+
+static void __cdecl hook_walk3d_level_init(void)
+{
+    if (real_level_init)
+        real_level_init();
+
+    g_gate0_active   = FALSE;
+    g_gate0_skipped  = FALSE;
+    g_gate0_anim_ran = FALSE;
+    g_gate0_step     = 0;
+    g_gate0_start_ms = 0;
+    g_gate0_total_ms = 0;
+    g_gate0_snd_obj  = NULL;
+
+    if (!g_wbase)
+        return;
+
+    const DWORD *p_first = (const DWORD *)(g_wbase + W3D_RVA_FIRST_FRAME);
+    const DWORD *p_zone  = (const DWORD *)(g_wbase + W3D_RVA_CUR_ZONE);
+    void *const *p_snd   = (void *const *)(g_wbase + W3D_RVA_GATE0_SND);
+    const DWORD *p_abort = (const DWORD *)PV(0x004AA464u);
+
+    if (!is_committed(p_first) || !is_committed(p_zone) || !is_committed(p_snd))
+        return;
+    if (*p_first == 0 || *p_zone != 0)
+        return;
+    if (is_committed(p_abort) && *p_abort != 0)
+        return;
+
+    void *snd_obj = *p_snd;
+    if (!snd_obj || !walk3d_is_sound_obj_playing(snd_obj))
+        return;
+
+    g_gate0_active   = TRUE;
+    g_gate0_snd_obj  = snd_obj;
+    g_gate0_start_ms = GetTickCount();
+    g_gate0_total_ms = walk3d_get_sound_obj_duration_ms(snd_obj);
+}
+
+static void __cdecl hook_walk3d_gate0_stop(void *snd_obj)
+{
+    if (g_gate0_active && !g_gate0_skipped && snd_obj && walk3d_is_sound_obj_playing(snd_obj)) {
+        /* В режиме без шлема анимация 1002AD00 не запускалась — держим экран 640x480 */
+        if (!g_gate0_anim_ran)
+            g_in_gate0_wait = TRUE;
+
+        while (walk3d_is_sound_obj_playing(snd_obj)) {
+            if (GetTickCount() - g_gate0_start_ms >= 5500u)
+                break;
+            if (walk3d_gate0_poll_skip()) {
+                g_gate0_skipped = TRUE;
+                break;
+            }
+            Sleep(10);
+        }
+
+        g_in_gate0_wait = FALSE;
+    }
+
+    g_gate0_active  = FALSE;
+    g_gate0_snd_obj = NULL;
+
+    if (real_gate0_stop)
+        real_gate0_stop(snd_obj);
+}
+
 static void install_hooks_once(uintptr_t wbase)
 {
     if (g_hooks_installed || !wbase)
@@ -2022,6 +2378,34 @@ static void install_hooks_once(uintptr_t wbase)
                   (void *)hook_terminal_load, (void **)&real_term_load);
     patch_call_e8(wbase, W3D_RVA_TERM_CALL_EXIT, W3D_RVA_TERM_EXIT_FN,
                   (void *)hook_terminal_exit, (void **)&real_term_exit);
+
+    /* 4b. Доигрывание GATE0.WAV / GATE0E.WAV ("Производится монтаж боевого костюма") с пропуском */
+    patch_call_e8(wbase, W3D_RVA_CALL_LEVEL_INIT, W3D_RVA_FN_LEVEL_INIT,
+                  (void *)hook_walk3d_level_init, (void **)&real_level_init);
+    patch_call_e8(wbase, W3D_RVA_CALL_GATE0_STOP, W3D_RVA_FN_SND_STOP,
+                  (void *)hook_walk3d_gate0_stop, (void **)&real_gate0_stop);
+
+    /* 5. Коррекция начальной шкалы боеприпасов при посадке (быстрый путь и анимация визора) */
+    patch_call_e8(wbase, W3D_RVA_BOOT_HUD_CALL, W3D_RVA_DRAW_HUD_FN,
+                  (void *)hook_walk3d_boot_draw_hud, (void **)&real_walk3d_draw_hud);
+    if (!game_is_walk3d_jul97()) {
+        BYTE *p_fast = (BYTE *)(wbase + W3D_RVA_FAST_AMMO_MOV);
+        uint32_t expected_va = (uint32_t)(wbase + W3D_RVA_AMMO_BAR_LEVEL);
+        uint32_t actual_va = 0;
+        if (is_committed(p_fast) && p_fast[0] == 0xA3u) {
+            memcpy(&actual_va, p_fast + 1, sizeof(actual_va));
+            if (actual_va == expected_va) {
+                DWORD old_prot = 0;
+                if (VirtualProtect(p_fast, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                    int32_t rel = (int32_t)((uintptr_t)hook_walk3d_fast_ammo_init - ((uintptr_t)p_fast + 5u));
+                    p_fast[0] = 0xE8u;
+                    memcpy(p_fast + 1, &rel, sizeof(rel));
+                    VirtualProtect(p_fast, 5, old_prot, &old_prot);
+                    FlushInstructionCache(GetCurrentProcess(), p_fast, 5);
+                }
+            }
+        }
+    }
 
     g_hooks_installed = TRUE;
 }

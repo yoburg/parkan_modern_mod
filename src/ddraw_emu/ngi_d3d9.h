@@ -23,6 +23,7 @@ BOOL ngi_d3d9_is_supported(void);
 void ngi_d3d9_get_max_rt_size(DWORD *out_w, DWORD *out_h);
 void ngi_d3d9_shutdown(void);
 void ngi_d3d9_on_window_resize(HWND hwnd);
+void ngi_d3d9_set_gamma_preview(int gamma_pct);
 
 /* Вывод готового 32-битного кадра BGRA через D3D9Ex swapchain (меню, заставки, fallback). */
 BOOL ngi_d3d9_present_bgra(HWND hwnd,

@@ -6,6 +6,7 @@ add_library(ddraw_emu SHARED
     crash_diag.c
     video_config.c
     difficulty.c
+    gameplay_fixes.c
     cockpit_16x9.c
     space_hires.c
     controls_config.c

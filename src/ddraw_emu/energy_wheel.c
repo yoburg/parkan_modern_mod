@@ -167,6 +167,7 @@ static DWORD g_reticle_vis_addr  = 0;
 
 static volatile LONG g_wheel_active    = 0;
 static volatile LONG g_reticle_cleared = 0;
+static volatile LONG g_wheel_dirty     = 0;
 static BOOL          g_reticle_hooked  = FALSE;
 static BOOL          g_fs_hud_hooked   = FALSE;
 static int           g_hovered         = ENERGY_CENTER_IDX;
@@ -174,6 +175,13 @@ static int           g_cursor_x        = 319;
 static int           g_cursor_y        = 209;
 static POINT         g_last_phys_pt    = { 0, 0 };
 static BOOL          g_has_last_phys   = FALSE;
+
+#define WHEEL_SPRITE_RAD  (WHEEL_OUTER_R + 2)
+#define WHEEL_SPRITE_DIM  (WHEEL_SPRITE_RAD * 2 + 1)
+
+/* Предзапечённые премультиплицированные A8R8G8B8-спрайты колеса для 9 состояний наведения. */
+static DWORD g_wheel_sprites[ENERGY_MODE_COUNT][WHEEL_SPRITE_DIM * WHEEL_SPRITE_DIM];
+static BOOL  g_wheel_sprite_baked[ENERGY_MODE_COUNT];
 
 static __declspec(naked) void hook_reticle_check(void)
 {
@@ -572,6 +580,7 @@ void energy_wheel_open(HWND hwnd)
     g_hovered = ENERGY_CENTER_IDX;
     InterlockedExchange(&g_reticle_cleared, 0);
     InterlockedExchange(&g_wheel_active, 1);
+    InterlockedExchange(&g_wheel_dirty, 1);
 
     G_MOUSE_X = (DWORD)cx;
     G_MOUSE_Y = (DWORD)cy;
@@ -595,8 +604,7 @@ void energy_wheel_on_mouse_move(int gx, int gy)
 
     if (next != g_hovered) {
         g_hovered = next;
-        if (g_reticle_cleared)
-            ddraw_emu_refresh_present();
+        InterlockedExchange(&g_wheel_dirty, 1);
     }
 }
 
@@ -610,6 +618,7 @@ void energy_wheel_commit_and_close(HWND hwnd)
 
     InterlockedExchange(&g_wheel_active, 0);
     InterlockedExchange(&g_reticle_cleared, 0);
+    InterlockedExchange(&g_wheel_dirty, 1);
     g_has_last_phys = FALSE;
 
     controls_apply_energy_mode(hwnd, selected);
@@ -619,7 +628,18 @@ void energy_wheel_cancel(void)
 {
     InterlockedExchange(&g_wheel_active, 0);
     InterlockedExchange(&g_reticle_cleared, 0);
+    InterlockedExchange(&g_wheel_dirty, 1);
     g_has_last_phys = FALSE;
+}
+
+BOOL energy_wheel_consume_dirty(void)
+{
+    return (InterlockedExchange(&g_wheel_dirty, 0) != 0);
+}
+
+void energy_wheel_mark_dirty(void)
+{
+    InterlockedExchange(&g_wheel_dirty, 1);
 }
 
 static __inline float clamp01(float v)
@@ -719,23 +739,34 @@ static void render_fs_energy_icon(DWORD *bgra, DWORD width, DWORD height)
     blit_icon_25x25(bgra, (int)width, (int)width, (int)height, cx - 12, cy - 12, mode, 0xFF28D828u);
 }
 
-void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
+static __inline void over_premul_f(float *pr, float *pg, float *pb, float *pa,
+                                   float sr, float sg, float sb, float sa)
 {
-    render_fs_energy_icon(bgra, width, height);
-
-    if (!g_wheel_active || !bgra || (width != 640u && width != 856u && width != 1120u) || height != 480u)
+    if (sa <= 0.0f)
         return;
-
-    if (!is_space_wheel_allowed(hwnd)) {
-        energy_wheel_cancel();
+    if (sa >= 0.999f) {
+        *pr = sr;
+        *pg = sg;
+        *pb = sb;
+        *pa = 1.0f;
         return;
     }
+    float inv = 1.0f - sa;
+    *pr = sr * sa + (*pr) * inv;
+    *pg = sg * sa + (*pg) * inv;
+    *pb = sb * sa + (*pb) * inv;
+    *pa = sa + (*pa) * inv;
+}
 
-    sync_physical_cursor_snapshot(hwnd);
+static void bake_wheel_sprite(int hovered)
+{
+    if (hovered < 0 || hovered >= ENERGY_MODE_COUNT)
+        hovered = ENERGY_CENTER_IDX;
+    if (g_wheel_sprite_baked[hovered])
+        return;
 
-    int cx, cy;
-    get_wheel_center(&cx, &cy);
-    int hovered = g_hovered;
+    DWORD *dst = g_wheel_sprites[hovered];
+    memset(dst, 0, sizeof(g_wheel_sprites[hovered]));
 
     float spoke_ux[8], spoke_uy[8];
     for (int k = 0; k < 8; ++k) {
@@ -750,17 +781,14 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
     float hi_angle = (hi_slot >= 0) ? (k_sector_angles_deg[hovered] * (WHEEL_PI / 180.0f)) : 0.0f;
     const float half_wedge = WHEEL_PI / 8.0f;
 
-    int pad = WHEEL_OUTER_R + 2;
-    int x0 = cx - pad; if (x0 < 0) x0 = 0;
-    int y0 = cy - pad; if (y0 < 0) y0 = 0;
-    int x1 = cx + pad; if (x1 >= (int)width)  x1 = (int)width - 1;
-    int y1 = cy + pad; if (y1 >= (int)height) y1 = (int)height - 1;
+    const int dim = WHEEL_SPRITE_DIM;
+    const int rad_c = WHEEL_SPRITE_RAD;
 
-    for (int py = y0; py <= y1; ++py) {
-        float dy = (float)(py - cy);
-        DWORD *row = bgra + py * (int)width;
-        for (int px = x0; px <= x1; ++px) {
-            float dx = (float)(px - cx);
+    for (int sy = 0; sy < dim; ++sy) {
+        float dy = (float)(sy - rad_c);
+        DWORD *row = dst + sy * dim;
+        for (int sx = 0; sx < dim; ++sx) {
+            float dx = (float)(sx - rad_c);
             float r = sqrtf(dx * dx + dy * dy);
             if (r > (float)WHEEL_OUTER_R + 1.5f)
                 continue;
@@ -768,11 +796,12 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
             float disc_cov = clamp01((float)WHEEL_OUTER_R + 0.5f - r);
             float hub_cov  = clamp01((float)WHEEL_INNER_R + 0.5f - r);
             float band_cov = clamp01(disc_cov - hub_cov);
-            DWORD *pix = &row[px];
+
+            float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
 
             /* Тёмно-сливовый фон (#10080F) + зелёная/жёлтая заливка секторов */
             if (disc_cov > 0.0f)
-                blend_bgra(pix, 16, 8, 15, 0.82f * disc_cov);
+                over_premul_f(&pr, &pg, &pb, &pa, 16.0f, 8.0f, 15.0f, 0.82f * disc_cov);
 
             float hi_ang_cov = 0.0f;
             if (hi_slot >= 0) {
@@ -784,13 +813,13 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
                 float hi_w = hi_ang_cov * band_cov;
                 float norm_w = band_cov - hi_w;
                 if (norm_w > 0.0f)
-                    blend_bgra(pix, 33, 188, 33, norm_w * (28.0f / 255.0f));
+                    over_premul_f(&pr, &pg, &pb, &pa, 33.0f, 188.0f, 33.0f, norm_w * (28.0f / 255.0f));
                 if (hi_w > 0.0f)
-                    blend_bgra(pix, 255, 196, 0, hi_w * (105.0f / 255.0f));
+                    over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, hi_w * (105.0f / 255.0f));
             }
 
             if (hovered == ENERGY_CENTER_IDX && hub_cov > 0.0f)
-                blend_bgra(pix, 255, 196, 0, hub_cov * (105.0f / 255.0f));
+                over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, hub_cov * (105.0f / 255.0f));
 
             /* Разделительные спицы (#40263B) и выделение спиц активного сектора (#FFC400) */
             float r_seg = clamp01(r - (float)WHEEL_INNER_R + 0.5f) *
@@ -804,7 +833,7 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
                         float perp = fabsf(-dx * spoke_uy[k] + dy * spoke_ux[k]);
                         float scov = clamp01(0.95f - perp) * r_seg;
                         if (scov > 0.0f)
-                            blend_bgra(pix, 64, 38, 59, scov);
+                            over_premul_f(&pr, &pg, &pb, &pa, 64.0f, 38.0f, 59.0f, scov);
                     }
                 }
                 if (hi_slot >= 0) {
@@ -816,7 +845,7 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
                             float perp = fabsf(-dx * spoke_uy[k] + dy * spoke_ux[k]);
                             float scov = clamp01(1.15f - perp) * r_seg;
                             if (scov > 0.0f)
-                                blend_bgra(pix, 255, 196, 0, scov);
+                                over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, scov);
                         }
                     }
                 }
@@ -825,39 +854,137 @@ void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
             /* Контуры внешнего (#5A3952) и внутреннего кольца + жёлтая дуга выбора */
             float outer_ring = clamp01(1.05f - fabsf(r - (float)WHEEL_OUTER_R));
             if (outer_ring > 0.0f)
-                blend_bgra(pix, 90, 57, 82, outer_ring);
+                over_premul_f(&pr, &pg, &pb, &pa, 90.0f, 57.0f, 82.0f, outer_ring);
             if (hi_ang_cov > 0.0f) {
                 float hi_outer = clamp01(1.30f - fabsf(r - (float)WHEEL_OUTER_R)) * hi_ang_cov;
                 if (hi_outer > 0.0f)
-                    blend_bgra(pix, 255, 196, 0, hi_outer);
+                    over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, hi_outer);
             }
 
             float inner_ring = clamp01(1.05f - fabsf(r - (float)WHEEL_INNER_R));
             if (inner_ring > 0.0f)
-                blend_bgra(pix, 90, 57, 82, inner_ring);
+                over_premul_f(&pr, &pg, &pb, &pa, 90.0f, 57.0f, 82.0f, inner_ring);
             if (hovered == ENERGY_CENTER_IDX) {
                 float hi_inner = clamp01(1.30f - fabsf(r - (float)WHEEL_INNER_R));
                 if (hi_inner > 0.0f)
-                    blend_bgra(pix, 255, 196, 0, hi_inner);
+                    over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, hi_inner);
             } else if (hi_ang_cov > 0.0f) {
                 float hi_inner = clamp01(1.20f - fabsf(r - (float)WHEEL_INNER_R)) * hi_ang_cov;
                 if (hi_inner > 0.0f)
-                    blend_bgra(pix, 255, 196, 0, hi_inner);
+                    over_premul_f(&pr, &pg, &pb, &pa, 255.0f, 196.0f, 0.0f, hi_inner);
+            }
+
+            if (pa > 0.0f) {
+                DWORD ia = (DWORD)(pa * 255.0f + 0.5f);
+                if (ia > 255u) ia = 255u;
+                DWORD ir = (DWORD)(pr + 0.5f);
+                DWORD ig = (DWORD)(pg + 0.5f);
+                DWORD ib = (DWORD)(pb + 0.5f);
+                if (ir > ia) ir = ia;
+                if (ig > ia) ig = ia;
+                if (ib > ia) ib = ia;
+                row[sx] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
             }
         }
     }
 
-    /* Отрисовка 9 иконок поверх кольца */
+    /* Отрисовка 9 иконок поверх кольца (непрозрачные, A=255) */
     for (int i = 0; i < 8; ++i) {
         float rad = k_sector_angles_deg[i] * (WHEEL_PI / 180.0f);
-        int ix = cx + (int)lroundf((float)WHEEL_ICON_R * cosf(rad)) - 12;
-        int iy = cy + (int)lroundf((float)WHEEL_ICON_R * sinf(rad)) - 12;
+        int ix = rad_c + (int)lroundf((float)WHEEL_ICON_R * cosf(rad)) - 12;
+        int iy = rad_c + (int)lroundf((float)WHEEL_ICON_R * sinf(rad)) - 12;
         DWORD col = (i == hovered) ? 0xFFFFC400u : 0xFF21BC21u;
-        blit_icon_25x25(bgra, (int)width, (int)width, (int)height, ix, iy, i, col);
+        blit_icon_25x25(dst, dim, dim, dim, ix, iy, i, col);
     }
     {
         DWORD col = (hovered == ENERGY_CENTER_IDX) ? 0xFFFFC400u : 0xFF21BC21u;
-        blit_icon_25x25(bgra, (int)width, (int)width, (int)height,
-                        cx - 12, cy - 12, ENERGY_CENTER_IDX, col);
+        blit_icon_25x25(dst, dim, dim, dim,
+                        rad_c - 12, rad_c - 12, ENERGY_CENTER_IDX, col);
     }
+
+    g_wheel_sprite_baked[hovered] = TRUE;
+}
+
+const DWORD *energy_wheel_get_overlay_sprite(HWND hwnd, int *out_cx, int *out_cy,
+                                             int *out_dim, int *out_hovered)
+{
+    if (!g_wheel_active)
+        return NULL;
+
+    if (!is_space_wheel_allowed(hwnd)) {
+        energy_wheel_cancel();
+        return NULL;
+    }
+
+    sync_physical_cursor_snapshot(hwnd);
+
+    int cx, cy;
+    get_wheel_center(&cx, &cy);
+    int hovered = g_hovered;
+    if (hovered < 0 || hovered >= ENERGY_MODE_COUNT)
+        hovered = ENERGY_CENTER_IDX;
+
+    bake_wheel_sprite(hovered);
+
+    if (out_cx) *out_cx = cx;
+    if (out_cy) *out_cy = cy;
+    if (out_dim) *out_dim = WHEEL_SPRITE_DIM;
+    if (out_hovered) *out_hovered = hovered;
+    return g_wheel_sprites[hovered];
+}
+
+void energy_wheel_render_fs_icon(DWORD *bgra, DWORD width, DWORD height)
+{
+    render_fs_energy_icon(bgra, width, height);
+}
+
+void energy_wheel_render_wheel_cpu(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
+{
+    if (!g_wheel_active || !bgra || (width != 640u && width != 856u && width != 1120u) || height != 480u)
+        return;
+
+    int cx = 0, cy = 0, dim = 0, hovered = 0;
+    const DWORD *spr = energy_wheel_get_overlay_sprite(hwnd, &cx, &cy, &dim, &hovered);
+    if (!spr || dim <= 0)
+        return;
+
+    int rad_c = dim / 2;
+    int ox = cx - rad_c;
+    int oy = cy - rad_c;
+
+    for (int sy = 0; sy < dim; ++sy) {
+        int py = oy + sy;
+        if (py < 0 || py >= (int)height)
+            continue;
+        const DWORD *srow = spr + sy * dim;
+        DWORD *drow = bgra + py * (int)width;
+        for (int sx = 0; sx < dim; ++sx) {
+            DWORD sp = srow[sx];
+            DWORD sa = sp >> 24;
+            if (sa == 0u)
+                continue;
+            int px = ox + sx;
+            if (px < 0 || px >= (int)width)
+                continue;
+            if (sa == 255u) {
+                drow[px] = sp;
+            } else {
+                DWORD inv = 255u - sa;
+                DWORD dp = drow[px];
+                DWORD dr = ((sp >> 16) & 0xFFu) + ((((dp >> 16) & 0xFFu) * inv + 127u) / 255u);
+                DWORD dg = ((sp >> 8)  & 0xFFu) + ((((dp >> 8)  & 0xFFu) * inv + 127u) / 255u);
+                DWORD db = (sp         & 0xFFu) + (((dp         & 0xFFu) * inv + 127u) / 255u);
+                if (dr > 255u) dr = 255u;
+                if (dg > 255u) dg = 255u;
+                if (db > 255u) db = 255u;
+                drow[px] = 0xFF000000u | (dr << 16) | (dg << 8) | db;
+            }
+        }
+    }
+}
+
+void energy_wheel_render(DWORD *bgra, DWORD width, DWORD height, HWND hwnd)
+{
+    energy_wheel_render_fs_icon(bgra, width, height);
+    energy_wheel_render_wheel_cpu(bgra, width, height, hwnd);
 }

@@ -5,8 +5,9 @@ sampler2D s_tex0 : register(s0); // основная 8-битная (L8) или 
 sampler2D s_pal  : register(s1); // палитра 256x1 (A8R8G8B8)
 sampler2D s_fade : register(s2); // таблица затенения 256 x num_levels (L8)
 
-float4 c_ps_fade : register(c0); // x = (float)(num_levels - 1), y = 1.0f / (float)num_levels
-float4 c_ps_tint : register(c1); // rgb = множитель цвета, a = альфа для .ALF
+float4 c_ps_fade  : register(c0); // x = (float)(num_levels - 1), y = 1.0f / (float)num_levels
+float4 c_ps_tint  : register(c1); // rgb = множитель цвета, a = альфа для .ALF
+float4 c_ps_gamma : register(c2); // x = 1.0f / gamma (1.0 = без изменений)
 
 struct VS_QUAD_IN {
     float4 pos : POSITION;
@@ -29,6 +30,14 @@ VS_QUAD_OUT VS_Quad(VS_QUAD_IN inp)
 float4 PS_QuadOpaque(VS_QUAD_OUT inp) : COLOR0
 {
     float3 c = tex2D(s_tex0, inp.uv).rgb;
+    return float4(c, 1.0f);
+}
+
+float4 PS_QuadOpaqueGamma(VS_QUAD_OUT inp) : COLOR0
+{
+    float3 c = saturate(tex2D(s_tex0, inp.uv).rgb);
+    float3 g = pow(max(c, 1e-6f), c_ps_gamma.x);
+    c = (c > 0.0f) ? g : 0.0f;
     return float4(c, 1.0f);
 }
 

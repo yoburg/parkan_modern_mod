@@ -15,6 +15,7 @@
 #include <string.h>
 #include "video_config.h"
 #include "difficulty.h"
+#include "gameplay_fixes.h"
 #include "controls_config.h"
 #include "autosave.h"
 #include "energy_wheel.h"
@@ -346,6 +347,9 @@ static void present_surface(FakeSurface *s)
     if (w == 0 || h == 0)
         return;
 
+    if (s->is_primary && walk3d_16x9_is_terminal_active())
+        gameplay_fixes_sync_planet_terminal();
+
     EnterCriticalSection(&st->cs);
     if (ensure_conv_buf_locked(st, w, h)) {
         cockpit_16x9_sync_layout();
@@ -357,7 +361,7 @@ static void present_surface(FakeSurface *s)
             cockpit_16x9_draw_wings(st->conv_buf, w);
 
         if (s->is_primary && !settings_menu_is_active())
-            energy_wheel_render(st->conv_buf, w, h, hwnd);
+            energy_wheel_render_fs_icon(st->conv_buf, w, h);
 
         RECT vp;
         video_config_get_viewport(hwnd, &vp);
@@ -367,15 +371,19 @@ static void present_surface(FakeSurface *s)
         DWORD *hi_bgra = NULL;
         DWORD hi_w = 0, hi_h = 0;
         if (!g_in_credits && space_hires_present_d3d9(hwnd, st->conv_buf, w, pres_w, &vp)) {
-            /* Выведено напрямую через D3D9 GPU */
-        } else if (!g_in_credits && space_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
-            blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
-        } else if (!g_in_credits && walk3d_hires_present_d3d9(hwnd, st->conv_buf, w, pres_w, &vp)) {
-            /* Выведено напрямую через D3D9 GPU */
-        } else if (!g_in_credits && walk3d_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
-            blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
+            /* Выведено напрямую через D3D9 GPU (колесо энергии рисуется отдельным GPU-квадом) */
         } else {
-            blit_bgra_to_hwnd(hwnd, st->conv_buf, w, h, pres_w, pres_h);
+            if (s->is_primary && !settings_menu_is_active())
+                energy_wheel_render_wheel_cpu(st->conv_buf, w, h, hwnd);
+            if (!g_in_credits && space_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
+                blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
+            } else if (!g_in_credits && walk3d_hires_present_d3d9(hwnd, st->conv_buf, w, pres_w, &vp)) {
+                /* Выведено напрямую через D3D9 GPU */
+            } else if (!g_in_credits && walk3d_hires_composite(st->conv_buf, w, pres_w, vp_w, vp_h, &hi_bgra, &hi_w, &hi_h)) {
+                blit_bgra_to_hwnd(hwnd, hi_bgra, hi_w, hi_h, hi_w, hi_h);
+            } else {
+                blit_bgra_to_hwnd(hwnd, st->conv_buf, w, h, pres_w, pres_h);
+            }
         }
     }
     LeaveCriticalSection(&st->cs);
@@ -1755,6 +1763,7 @@ HRESULT WINAPI DirectDrawCreate(GUID *lpGUID, LPDIRECTDRAW *lplpDD, IUnknown *pU
     settings_menu_install_hook();
     autosave_install_hooks();
     difficulty_init();
+    gameplay_fixes_init();
     controls_config_init();
     energy_wheel_init();
     cockpit_16x9_init();
