@@ -465,6 +465,8 @@ static BOOL WINAPI hook_KillTimer(HWND hWnd, UINT_PTR uIDEvent)
 static BOOL WINAPI hook_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg)
 {
     if ((wRemoveMsg & PM_REMOVE) && wMsgFilterMin == 0u && wMsgFilterMax == 0u && lpMsg != NULL) {
+        if (g_hwnd)
+            controls_poll_extra_mouse(g_hwnd);
         for (;;) {
             BOOL ok = real_PeekMessageA(lpMsg, hWnd, 0u, 0u, wRemoveMsg);
             if (!ok)
@@ -671,6 +673,7 @@ static LRESULT CALLBACK subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         space_timer_release_1ms();
         release_cursor_clip(TRUE);
         controls_on_focus_lost(hwnd);
+        controls_shutdown();
         video_config_shutdown();
     } else if (msg >= 0x0200u && msg <= 0x0209u && !g_dispatch_scaled) {
         lParam = cursor_fix_phys_to_game(hwnd, lParam);

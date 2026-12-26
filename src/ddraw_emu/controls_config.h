@@ -17,6 +17,16 @@ extern "C" {
 #define CTRL_BIND_WHEEL_UP   0x1004u /* Колесо вверх */
 #define CTRL_BIND_WHEEL_DOWN 0x1005u /* Колесо вниз */
 #define CTRL_BIND_WHEEL_BOTH 0x1006u /* Колесико мыши (вверх/вниз) */
+#define CTRL_BIND_MOUSE4     0x1007u /* Mouse4 (XButton1) */
+#define CTRL_BIND_MOUSE5     0x1008u /* Mouse5 (XButton2) */
+#define CTRL_BIND_MOUSE6     0x1009u /* Mouse6 */
+#define CTRL_BIND_MOUSE7     0x100Au /* Mouse7 */
+#define CTRL_BIND_MOUSE8     0x100Bu /* Mouse8 */
+#define CTRL_BIND_MOUSE9     0x100Cu /* Mouse9 */
+#define CTRL_BIND_MOUSE10    0x100Du /* Mouse10 */
+#define CTRL_BIND_MOUSE11    0x100Eu /* Mouse11 */
+#define CTRL_BIND_MOUSE12    0x100Fu /* Mouse12 */
+#define CTRL_BIND_MOUSE13    0x1010u /* Mouse13 */
 
 #define CTRL_SENS_MIN_PCT     10
 #define CTRL_SENS_MAX_PCT     200
@@ -119,9 +129,15 @@ void     controls_apply_to_walk3d(void);
 uint16_t controls_get_modern_default(int act);
 uint16_t controls_get_fp_modern_default(int act);
 void     controls_format_bind_name(uint16_t code, BOOL classic_shift_alias, char *out, size_t cap);
+uint16_t controls_extract_key_scancode(WPARAM wParam, LPARAM lParam);
+uint16_t controls_extract_xbutton_bind(WPARAM wParam);
+void     controls_capture_extra_mouse_begin(HWND hwnd);
+uint16_t controls_capture_extra_mouse_poll(HWND hwnd);
+void     controls_poll_extra_mouse(HWND hwnd);
 
 BOOL     controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM *plParam, LRESULT *out_res);
 void     controls_on_focus_lost(HWND hwnd);
+void     controls_shutdown(void);
 void     controls_apply_energy_mode(HWND hwnd, int mode_idx);
 BOOL     controls_is_walk3d_mouselook_active(HWND hwnd);
 

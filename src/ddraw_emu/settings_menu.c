@@ -30,6 +30,16 @@
 #include "winmm_fallback.h"
 #include "game_ver.h"
 
+#ifndef WM_XBUTTONDOWN
+#define WM_XBUTTONDOWN   0x020Bu
+#endif
+#ifndef WM_XBUTTONUP
+#define WM_XBUTTONUP     0x020Cu
+#endif
+#ifndef WM_XBUTTONDBLCLK
+#define WM_XBUTTONDBLCLK 0x020Du
+#endif
+
 extern void   frame_interp_on_config_changed(void);
 
 extern LPARAM cursor_fix_phys_to_game(HWND hwnd, LPARAM lParam);
@@ -2361,13 +2371,22 @@ static void run_controls_profile_submenu(const NgiApi *ngi, HWND hwnd, void **sp
             while (PeekMessageA(&msg, NULL, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE)) {}
             while (PeekMessageA(&msg, NULL, WM_RBUTTONUP, WM_RBUTTONUP, PM_REMOVE)) {}
             while (PeekMessageA(&msg, NULL, WM_MBUTTONUP, WM_MBUTTONUP, PM_REMOVE)) {}
+            while (PeekMessageA(&msg, NULL, WM_XBUTTONUP, WM_XBUTTONUP, PM_REMOVE)) {}
 
-            if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
+            uint16_t extra_mouse_bind = controls_capture_extra_mouse_poll(hwnd);
+            if (extra_mouse_bind != CTRL_BIND_NONE) {
+                commit_captured_bind(&staged, is_space, &capturing_act, extra_mouse_bind);
+            } else if (PeekMessageA(&msg, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) {
                 commit_captured_bind(&staged, is_space, &capturing_act, CTRL_BIND_LMB);
             } else if (PeekMessageA(&msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDOWN, PM_REMOVE)) {
                 commit_captured_bind(&staged, is_space, &capturing_act, CTRL_BIND_RMB);
             } else if (PeekMessageA(&msg, NULL, WM_MBUTTONDOWN, WM_MBUTTONDOWN, PM_REMOVE)) {
                 commit_captured_bind(&staged, is_space, &capturing_act, CTRL_BIND_MMB);
+            } else if (PeekMessageA(&msg, NULL, WM_XBUTTONDOWN, WM_XBUTTONDOWN, PM_REMOVE) ||
+                       PeekMessageA(&msg, NULL, WM_XBUTTONDBLCLK, WM_XBUTTONDBLCLK, PM_REMOVE)) {
+                uint16_t xb = controls_extract_xbutton_bind(msg.wParam);
+                if (xb != CTRL_BIND_NONE)
+                    commit_captured_bind(&staged, is_space, &capturing_act, xb);
             } else if (PeekMessageA(&msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
                 int wdelta = (int)(short)HIWORD(msg.wParam);
                 if (wdelta != 0)
@@ -2384,7 +2403,7 @@ static void run_controls_profile_submenu(const NgiApi *ngi, HWND hwnd, void **sp
                         }
                         if (kmsg.wParam == VK_F4 && (kmsg.lParam & 0x20000000) != 0)
                             continue;
-                        uint16_t sc = (uint16_t)(((DWORD)kmsg.lParam >> 16) & 0x1FFu);
+                        uint16_t sc = controls_extract_key_scancode(kmsg.wParam, kmsg.lParam);
                         if (sc != 0u) {
                             commit_captured_bind(&staged, is_space, &capturing_act, sc);
                             break;
@@ -2393,6 +2412,7 @@ static void run_controls_profile_submenu(const NgiApi *ngi, HWND hwnd, void **sp
                 }
             }
         } else {
+            while (PeekMessageA(&msg, NULL, WM_XBUTTONDOWN, WM_XBUTTONDBLCLK, PM_REMOVE)) {}
             if (PeekMessageA(&msg, NULL, WM_CAPTURECHANGED, WM_CAPTURECHANGED, PM_REMOVE)) {
                 if ((HWND)msg.lParam != hwnd)
                     dragging_sb = FALSE;
@@ -2457,6 +2477,12 @@ static void run_controls_profile_submenu(const NgiApi *ngi, HWND hwnd, void **sp
                                 staged.fp_custom[FP_ACT_WEAPON_WHEEL] = CTRL_BIND_WHEEL_BOTH;
                             }
                         } else if (act_id >= 0) {
+                            MSG flush_msg;
+                            while (PeekMessageA(&flush_msg, NULL, WM_XBUTTONDOWN, WM_XBUTTONDBLCLK, PM_REMOVE)) {}
+                            while (PeekMessageA(&flush_msg, NULL, WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, PM_REMOVE)) {}
+                            while (PeekMessageA(&flush_msg, NULL, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, PM_REMOVE)) {}
+                            while (PeekMessageA(&flush_msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {}
+                            controls_capture_extra_mouse_begin(hwnd);
                             capturing_act = act_id;
                         }
                     }

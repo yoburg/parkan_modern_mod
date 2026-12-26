@@ -301,6 +301,20 @@ static const char *const k_fp_ini_key_names[FP_ACT_COUNT] = {
     "FpCustom_HelmetToggle"
 };
 
+#ifndef WM_XBUTTONDOWN
+#define WM_XBUTTONDOWN   0x020Bu
+#endif
+#ifndef WM_XBUTTONUP
+#define WM_XBUTTONUP     0x020Cu
+#endif
+#ifndef WM_XBUTTONDBLCLK
+#define WM_XBUTTONDBLCLK 0x020Du
+#endif
+
+#define CTRL_EXTRA_MOUSE_COUNT 10
+#define CTRL_MOUSE_BTN_COUNT   (3 + CTRL_EXTRA_MOUSE_COUNT) /* 0=LMB,1=RMB,2=MMB,3=Mouse4..12=Mouse13 */
+#define CTRL_RAW_EXTRA_MASK    0x1FE0u                      /* биты 5..12 (Mouse6..Mouse13) */
+
 static ControlsConfig g_cfg;
 static BOOL           g_init            = FALSE;
 static BOOL           g_hooked          = FALSE;
@@ -308,10 +322,12 @@ static BOOL           g_ctrl_set_loaded = FALSE;
 static char           g_ini_path[MAX_PATH] = "setting.ini";
 static DWORD          g_classic_scancodes[28];
 static DWORD          g_classic_energy_scancodes[CLASSIC_ENERGY_COUNT];
-static int            g_mouse_btn_active[3] = { -1, -1, -1 }; /* 0=LMB, 1=RMB, 2=MMB */
+static int            g_mouse_btn_active[CTRL_MOUSE_BTN_COUNT] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 static BOOL           g_manual_paused_by_wheel = FALSE;
-static uint8_t        g_space_accel_mask = 0u; /* bit0=осн.кл., bit1=правый аналог, bit2..4=мышь */
-static uint8_t        g_space_decel_mask = 0u;
+static uint32_t       g_space_accel_mask = 0u; /* bit0=осн.кл., bit1=правый аналог, bit2..14=мышь */
+static uint32_t       g_space_decel_mask = 0u;
 static int            g_space_throttle_dir = 0; /* +1=ускорение, -1=замедление, 0=нет */
 static DWORD          g_space_throttle_next_ms = 0u;
 
@@ -319,10 +335,98 @@ static uintptr_t      g_walk3d_base        = 0;
 static BOOL           g_walk3d_cfg_loaded  = FALSE;
 static float          g_walk3d_base_sens_x = 1.0f;
 static float          g_walk3d_base_sens_y = 1.0f;
-static int            g_fp_mouse_btn_active[3] = { -1, -1, -1 }; /* 0=LMB, 1=RMB, 2=MMB */
+static int            g_fp_mouse_btn_active[CTRL_MOUSE_BTN_COUNT] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+};
 static HWND           g_w3d_raw_hwnd         = NULL;
 static BOOL           g_w3d_raw_registered   = FALSE;
 static DWORD          g_w3d_abs_fallback_ms  = 0;
+
+typedef struct {
+    HANDLE   hDevice;
+    uint32_t prev_extra_mask;
+} RawExtraMouseDev;
+
+#define RAW_EXTRA_MAX_DEVS 8
+static RawExtraMouseDev g_raw_extra_devs[RAW_EXTRA_MAX_DEVS];
+static uint32_t         g_raw_extra_seen_mask  = 0u;
+static BOOL             g_extra_capture_armed  = FALSE;
+static uint16_t         g_extra_capture_bind   = CTRL_BIND_NONE;
+
+/* Минимальные объявления DirectInput8 (без зависимости от dinput8.lib/dxguid.lib) */
+typedef struct {
+    const GUID *pguid;
+    DWORD       dwOfs;
+    DWORD       dwType;
+    DWORD       dwFlags;
+} MiniDiObjFmt;
+
+typedef struct {
+    DWORD               dwSize;
+    DWORD               dwObjSize;
+    DWORD               dwFlags;
+    DWORD               dwDataSize;
+    DWORD               dwNumObjs;
+    const MiniDiObjFmt *rgodf;
+} MiniDiDataFmt;
+
+typedef struct {
+    LONG lX;
+    LONG lY;
+    LONG lZ;
+    BYTE rgbButtons[16];
+} MiniDiMouseState16;
+
+typedef HRESULT (WINAPI *FnDirectInput8Create)(HINSTANCE, DWORD, const GUID *, void **, void *);
+
+static HMODULE  g_di8_mod             = NULL;
+static void    *g_di8_iface           = NULL;
+static void    *g_di8_mouse           = NULL;
+static HWND     g_di8_hwnd            = NULL;
+static BOOL     g_di8_init_failed     = FALSE;
+static uint32_t g_di8_prev_extra_mask = 0u;
+
+static uint16_t mouse_btn_index_to_bind(int btn)
+{
+    if (btn == 0) return CTRL_BIND_LMB;
+    if (btn == 1) return CTRL_BIND_RMB;
+    if (btn == 2) return CTRL_BIND_MMB;
+    if (btn >= 3 && btn < CTRL_MOUSE_BTN_COUNT)
+        return (uint16_t)(CTRL_BIND_MOUSE4 + (btn - 3));
+    return CTRL_BIND_NONE;
+}
+
+static int xbutton_wparam_to_btn(WPARAM wParam)
+{
+    WORD xb = HIWORD(wParam);
+    for (int i = 0; i < CTRL_EXTRA_MOUSE_COUNT; ++i) {
+        if (xb & (WORD)(1u << i))
+            return 3 + i;
+    }
+    return -1;
+}
+
+uint16_t controls_extract_xbutton_bind(WPARAM wParam)
+{
+    int btn = xbutton_wparam_to_btn(wParam);
+    return (btn >= 3) ? mouse_btn_index_to_bind(btn) : CTRL_BIND_NONE;
+}
+
+static const uint16_t k_f13_f24_scancodes[12] = {
+    0x064u, 0x065u, 0x066u, 0x067u, 0x068u, 0x069u,
+    0x06Au, 0x06Bu, 0x06Cu, 0x06Du, 0x06Eu, 0x076u
+};
+
+uint16_t controls_extract_key_scancode(WPARAM wParam, LPARAM lParam)
+{
+    if (wParam >= VK_F13 && wParam <= VK_F24)
+        return k_f13_f24_scancodes[wParam - VK_F13];
+    uint16_t sc = (uint16_t)(((DWORD)lParam >> 16) & 0x1FFu);
+    if (sc != 0u)
+        return sc;
+    UINT mapped = MapVirtualKeyA((UINT)wParam, 0u);
+    return (uint16_t)(mapped & 0x1FFu);
+}
 
 enum {
     W3D_MOVE_FWD   = 0,
@@ -390,6 +494,8 @@ static BOOL is_valid_bind(uint16_t code)
     if (code >= 1u && code <= 0x01FFu)
         return TRUE;
     if (code >= CTRL_BIND_LMB && code <= CTRL_BIND_WHEEL_DOWN)
+        return TRUE;
+    if (code >= CTRL_BIND_MOUSE4 && code <= CTRL_BIND_MOUSE13)
         return TRUE;
     return FALSE;
 }
@@ -625,9 +731,8 @@ void controls_apply_to_parkan(void)
     *(volatile DWORD *)PV(0x004AA44Cu) = 0;
     if (!game_is_first_edition())
         *(volatile DWORD *)PV(0x004AA4D8u) = 0;
-    g_mouse_btn_active[0] = -1;
-    g_mouse_btn_active[1] = -1;
-    g_mouse_btn_active[2] = -1;
+    for (int b = 0; b < CTRL_MOUSE_BTN_COUNT; ++b)
+        g_mouse_btn_active[b] = -1;
     g_manual_paused_by_wheel = FALSE;
     g_space_accel_mask = 0u;
     g_space_decel_mask = 0u;
@@ -748,9 +853,8 @@ void controls_apply_to_walk3d(void)
     *(volatile BYTE  *)(g_walk3d_base + WR(0x163B7Cu)) = 0;
     *(volatile BYTE  *)(g_walk3d_base + WR(0x163B80u)) = 0;
     *(volatile BYTE  *)(g_walk3d_base + WR(0x163B9Cu)) = 0;
-    g_fp_mouse_btn_active[0] = -1;
-    g_fp_mouse_btn_active[1] = -1;
-    g_fp_mouse_btn_active[2] = -1;
+    for (int b = 0; b < CTRL_MOUSE_BTN_COUNT; ++b)
+        g_fp_mouse_btn_active[b] = -1;
     walk3d_reset_move_held();
 
     /* Всегда убираем старые бинды поворота/наклона головы клавишами */
@@ -940,6 +1044,9 @@ static const KeyNameEntry k_key_names[] = {
     { 0x04Fu, "Num1" }, { 0x050u, "Num2" }, { 0x051u, "Num3" },
     { 0x052u, "Num0" }, { 0x053u, "Num." },
     { 0x057u, "F11" }, { 0x058u, "F12" },
+    { 0x064u, "F13" }, { 0x065u, "F14" }, { 0x066u, "F15" }, { 0x067u, "F16" },
+    { 0x068u, "F17" }, { 0x069u, "F18" }, { 0x06Au, "F19" }, { 0x06Bu, "F20" },
+    { 0x06Cu, "F21" }, { 0x06Du, "F22" }, { 0x06Eu, "F23" }, { 0x076u, "F24" },
     { 0x11Cu, "NumEnter" },
     { 0x11Du, "RCtrl" },
     { 0x135u, "Num/" },
@@ -982,6 +1089,11 @@ void controls_format_bind_name(uint16_t code, BOOL classic_shift_alias, char *ou
         return;
     default:
         break;
+    }
+
+    if (code >= CTRL_BIND_MOUSE4 && code <= CTRL_BIND_MOUSE13) {
+        _snprintf_s(out, cap, _TRUNCATE, "Mouse%u", (unsigned)(4u + (code - CTRL_BIND_MOUSE4)));
+        return;
     }
 
     int count = (int)(sizeof(k_key_names) / sizeof(k_key_names[0]));
@@ -1141,9 +1253,9 @@ static void space_throttle_reset(HWND hwnd, BOOL send_keyup)
     }
 }
 
-static void space_throttle_set_bit(BOOL is_accel, uint8_t bit, BOOL down)
+static void space_throttle_set_bit(BOOL is_accel, uint32_t bit, BOOL down)
 {
-    uint8_t *mask = is_accel ? &g_space_accel_mask : &g_space_decel_mask;
+    uint32_t *mask = is_accel ? &g_space_accel_mask : &g_space_decel_mask;
     if (down) {
         BOOL was_down = ((*mask & bit) != 0u);
         *mask |= bit;
@@ -1154,7 +1266,7 @@ static void space_throttle_set_bit(BOOL is_accel, uint8_t bit, BOOL down)
             g_space_throttle_next_ms = GetTickCount() + delay_ms;
         }
     } else {
-        *mask &= (uint8_t)(~bit);
+        *mask &= (uint32_t)(~bit);
         if (*mask == 0u) {
             DWORD period_ms = 33u;
             get_win_key_repeat_timing(NULL, &period_ms);
@@ -1396,6 +1508,8 @@ static void toggle_space_hud(void)
 
 static BOOL handle_mouse_button_up(HWND hwnd, int btn, LRESULT *out_res)
 {
+    if (btn < 0 || btn >= CTRL_MOUSE_BTN_COUNT)
+        return FALSE;
     if (g_mouse_btn_active[btn] >= 0) {
         int act = g_mouse_btn_active[btn];
         g_mouse_btn_active[btn] = -1;
@@ -1403,7 +1517,7 @@ static BOOL handle_mouse_button_up(HWND hwnd, int btn, LRESULT *out_res)
             close_energy_wheel_with_manual(hwnd, TRUE);
         } else if (act == SP_ACT_ACCEL || act == SP_ACT_DECEL) {
             BOOL is_accel = (act == SP_ACT_ACCEL);
-            space_throttle_set_bit(is_accel, (uint8_t)(1u << (2 + btn)), FALSE);
+            space_throttle_set_bit(is_accel, (uint32_t)(1u << (2 + btn)), FALSE);
             if ((is_accel ? g_space_accel_mask : g_space_decel_mask) == 0u)
                 dispatch_space_action(hwnd, act, TRUE, FALSE);
         } else if (act != SP_ACT_TOGGLE_HUD && act != SP_ACT_MANUAL_FLIGHT) {
@@ -1421,7 +1535,7 @@ static BOOL handle_mouse_button_up(HWND hwnd, int btn, LRESULT *out_res)
 
 static BOOL activate_mouse_button_down(HWND hwnd, int btn, int act, LRESULT *out_res)
 {
-    if (act < 0)
+    if (act < 0 || btn < 0 || btn >= CTRL_MOUSE_BTN_COUNT)
         return FALSE;
     if (act == SP_ACT_ENG_WHEEL) {
         g_mouse_btn_active[btn] = SP_ACT_ENG_WHEEL;
@@ -1443,7 +1557,7 @@ static BOOL activate_mouse_button_down(HWND hwnd, int btn, int act, LRESULT *out
     }
     g_mouse_btn_active[btn] = act;
     if (act == SP_ACT_ACCEL || act == SP_ACT_DECEL)
-        space_throttle_set_bit(act == SP_ACT_ACCEL, (uint8_t)(1u << (2 + btn)), TRUE);
+        space_throttle_set_bit(act == SP_ACT_ACCEL, (uint32_t)(1u << (2 + btn)), TRUE);
     dispatch_space_action(hwnd, act, FALSE, FALSE);
     *out_res = 0;
     return TRUE;
@@ -1536,23 +1650,346 @@ static void apply_walk3d_raw_delta(LONG dx, LONG dy)
     *(volatile float *)(g_walk3d_base + WALK3D_RVA_PITCH)    = pitch;
 }
 
+static void dispatch_extra_mouse_btn(HWND hwnd, int btn, BOOL is_up);
+static const uint16_t *active_fp_binds(void);
+
+static uint32_t *raw_extra_dev_slot(HANDLE hDevice)
+{
+    for (int i = 0; i < RAW_EXTRA_MAX_DEVS; ++i) {
+        if (g_raw_extra_devs[i].hDevice == hDevice)
+            return &g_raw_extra_devs[i].prev_extra_mask;
+    }
+    for (int i = 0; i < RAW_EXTRA_MAX_DEVS; ++i) {
+        if (g_raw_extra_devs[i].hDevice == NULL) {
+            g_raw_extra_devs[i].hDevice = hDevice;
+            g_raw_extra_devs[i].prev_extra_mask = 0u;
+            return &g_raw_extra_devs[i].prev_extra_mask;
+        }
+    }
+    g_raw_extra_devs[0].hDevice = hDevice;
+    g_raw_extra_devs[0].prev_extra_mask = 0u;
+    return &g_raw_extra_devs[0].prev_extra_mask;
+}
+
+static void process_raw_extra_mouse_buttons(HWND hwnd, HANDLE hDevice, DWORD ulRawButtons)
+{
+    uint32_t cur = (uint32_t)(ulRawButtons & CTRL_RAW_EXTRA_MASK);
+    uint32_t *pprev = raw_extra_dev_slot(hDevice);
+    uint32_t prev = *pprev;
+    if (cur == prev)
+        return;
+    *pprev = cur;
+
+    uint32_t pressed  = cur & ~prev;
+    uint32_t released = prev & ~cur;
+    g_raw_extra_seen_mask |= (pressed | released);
+
+    if (settings_menu_is_active()) {
+        if (g_extra_capture_armed && pressed != 0u && g_extra_capture_bind == CTRL_BIND_NONE) {
+            for (int b = 5; b < CTRL_MOUSE_BTN_COUNT; ++b) {
+                if (pressed & (1u << b)) {
+                    g_extra_capture_bind = mouse_btn_index_to_bind(b);
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    for (int b = 5; b < CTRL_MOUSE_BTN_COUNT; ++b) {
+        if (pressed & (1u << b))
+            dispatch_extra_mouse_btn(hwnd, b, FALSE);
+        if (released & (1u << b))
+            dispatch_extra_mouse_btn(hwnd, b, TRUE);
+    }
+}
+
 static BOOL handle_walk3d_raw_input(HWND hwnd, WPARAM wParam, LPARAM lParam, LRESULT *out_res)
 {
     RAWINPUT ri;
     UINT sz = (UINT)sizeof(ri);
     if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &ri, &sz, (UINT)sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
-        is_walk3d_mouselook_active(hwnd) &&
         ri.header.dwType == RIM_TYPEMOUSE) {
-        if ((ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0u) {
-            g_w3d_abs_fallback_ms = GetTickCount() | 1u;
-        } else if (ri.data.mouse.lLastX != 0 || ri.data.mouse.lLastY != 0) {
-            g_w3d_abs_fallback_ms = 0u;
-            apply_walk3d_raw_delta(ri.data.mouse.lLastX, ri.data.mouse.lLastY);
+        if (is_walk3d_mouselook_active(hwnd)) {
+            if ((ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0u) {
+                g_w3d_abs_fallback_ms = GetTickCount() | 1u;
+            } else if (ri.data.mouse.lLastX != 0 || ri.data.mouse.lLastY != 0) {
+                g_w3d_abs_fallback_ms = 0u;
+                apply_walk3d_raw_delta(ri.data.mouse.lLastX, ri.data.mouse.lLastY);
+            }
         }
+        process_raw_extra_mouse_buttons(hwnd, ri.header.hDevice, ri.data.mouse.ulRawButtons);
     }
 
     *out_res = DefWindowProcA(hwnd, WM_INPUT, wParam, lParam);
     return TRUE;
+}
+
+static void di8_release(void)
+{
+    if (g_di8_mouse) {
+        void **vt = *(void ***)g_di8_mouse;
+        ((HRESULT (WINAPI *)(void *))vt[8])(g_di8_mouse);  /* Unacquire */
+        ((ULONG   (WINAPI *)(void *))vt[2])(g_di8_mouse);  /* Release */
+        g_di8_mouse = NULL;
+    }
+    if (g_di8_iface) {
+        void **vt = *(void ***)g_di8_iface;
+        ((ULONG (WINAPI *)(void *))vt[2])(g_di8_iface);    /* Release */
+        g_di8_iface = NULL;
+    }
+    if (g_di8_mod) {
+        FreeLibrary(g_di8_mod);
+        g_di8_mod = NULL;
+    }
+    g_di8_hwnd = NULL;
+    g_di8_prev_extra_mask = 0u;
+}
+
+static BOOL di8_ensure_init(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return FALSE;
+    if (g_di8_mouse && g_di8_hwnd == hwnd)
+        return TRUE;
+    if (g_di8_mouse && g_di8_hwnd != hwnd) {
+        di8_release();
+        g_di8_init_failed = FALSE;
+    }
+    if (g_di8_init_failed)
+        return FALSE;
+
+    static const GUID k_iid_di8a = {
+        0xBF798030u, 0x483Au, 0x4DA2u,
+        { 0xAAu, 0x99u, 0x5Du, 0x64u, 0xEDu, 0x36u, 0x97u, 0x00u }
+    };
+    static const GUID k_guid_sysmouse = {
+        0x6F1D2B60u, 0xD5A0u, 0x11CFu,
+        { 0xBFu, 0xC7u, 0x44u, 0x45u, 0x53u, 0x54u, 0x00u, 0x00u }
+    };
+    static const GUID k_guid_xaxis = {
+        0xA36D02E0u, 0xC9F3u, 0x11CFu,
+        { 0xBFu, 0xC7u, 0x44u, 0x45u, 0x53u, 0x54u, 0x00u, 0x00u }
+    };
+    static const GUID k_guid_yaxis = {
+        0xA36D02E1u, 0xC9F3u, 0x11CFu,
+        { 0xBFu, 0xC7u, 0x44u, 0x45u, 0x53u, 0x54u, 0x00u, 0x00u }
+    };
+    static const GUID k_guid_zaxis = {
+        0xA36D02E2u, 0xC9F3u, 0x11CFu,
+        { 0xBFu, 0xC7u, 0x44u, 0x45u, 0x53u, 0x54u, 0x00u, 0x00u }
+    };
+    enum {
+        DI8_DIDFT_AXIS        = 0x00000003u,
+        DI8_DIDFT_BUTTON      = 0x0000000Cu,
+        DI8_DIDFT_ANYINSTANCE = 0x00FFFF00u,
+        DI8_DIDFT_OPTIONAL    = 0x80000000u,
+        DI8_DIDF_RELAXIS      = 0x00000002u,
+        DI8_DISCL_NONEXCL_FG  = 0x00000006u
+    };
+    static const MiniDiObjFmt k_objs[16] = {
+        { &k_guid_xaxis,  0u, DI8_DIDFT_AXIS   | DI8_DIDFT_ANYINSTANCE, 0u },
+        { &k_guid_yaxis,  4u, DI8_DIDFT_AXIS   | DI8_DIDFT_ANYINSTANCE, 0u },
+        { &k_guid_zaxis,  8u, DI8_DIDFT_AXIS   | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          12u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE, 0u },
+        { NULL,          13u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE, 0u },
+        { NULL,          14u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          15u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          16u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          17u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          18u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          19u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          20u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          21u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          22u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          23u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u },
+        { NULL,          24u, DI8_DIDFT_BUTTON | DI8_DIDFT_ANYINSTANCE | DI8_DIDFT_OPTIONAL, 0u }
+    };
+    static const MiniDiDataFmt k_fmt = {
+        sizeof(MiniDiDataFmt),
+        sizeof(MiniDiObjFmt),
+        DI8_DIDF_RELAXIS,
+        sizeof(MiniDiMouseState16),
+        16u,
+        k_objs
+    };
+
+    HMODULE mod = LoadLibraryA("dinput8.dll");
+    if (!mod) {
+        g_di8_init_failed = TRUE;
+        return FALSE;
+    }
+    FnDirectInput8Create fn_create = (FnDirectInput8Create)GetProcAddress(mod, "DirectInput8Create");
+    if (!fn_create) {
+        FreeLibrary(mod);
+        g_di8_init_failed = TRUE;
+        return FALSE;
+    }
+
+    void *pdi = NULL;
+    if (FAILED(fn_create(GetModuleHandleA(NULL), 0x0800u, &k_iid_di8a, &pdi, NULL)) || !pdi) {
+        FreeLibrary(mod);
+        g_di8_init_failed = TRUE;
+        return FALSE;
+    }
+
+    void **di_vt = *(void ***)pdi;
+    void *pdev = NULL;
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **, void *))di_vt[3])(
+        pdi, &k_guid_sysmouse, &pdev, NULL);
+    if (FAILED(hr) || !pdev) {
+        ((ULONG (WINAPI *)(void *))di_vt[2])(pdi);
+        FreeLibrary(mod);
+        g_di8_init_failed = TRUE;
+        return FALSE;
+    }
+
+    void **dev_vt = *(void ***)pdev;
+    hr = ((HRESULT (WINAPI *)(void *, const MiniDiDataFmt *))dev_vt[11])(pdev, &k_fmt);
+    if (SUCCEEDED(hr))
+        hr = ((HRESULT (WINAPI *)(void *, HWND, DWORD))dev_vt[13])(pdev, hwnd, DI8_DISCL_NONEXCL_FG);
+    if (FAILED(hr)) {
+        ((ULONG (WINAPI *)(void *))dev_vt[2])(pdev);
+        ((ULONG (WINAPI *)(void *))di_vt[2])(pdi);
+        FreeLibrary(mod);
+        g_di8_init_failed = TRUE;
+        return FALSE;
+    }
+
+    g_di8_mod   = mod;
+    g_di8_iface = pdi;
+    g_di8_mouse = pdev;
+    g_di8_hwnd  = hwnd;
+    g_di8_prev_extra_mask = 0u;
+    return TRUE;
+}
+
+static BOOL di8_read_extra_mask(HWND hwnd, uint32_t *out_mask)
+{
+    if (!out_mask)
+        return FALSE;
+    *out_mask = 0u;
+    if (!hwnd || GetForegroundWindow() != hwnd || IsIconic(hwnd))
+        return FALSE;
+    if (!di8_ensure_init(hwnd))
+        return FALSE;
+
+    void **dev_vt = *(void ***)g_di8_mouse;
+    MiniDiMouseState16 st;
+    memset(&st, 0, sizeof(st));
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))dev_vt[9])(
+        g_di8_mouse, (DWORD)sizeof(st), &st);
+    if (FAILED(hr)) {
+        hr = ((HRESULT (WINAPI *)(void *))dev_vt[7])(g_di8_mouse); /* Acquire */
+        if (FAILED(hr))
+            return FALSE;
+        hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))dev_vt[9])(
+            g_di8_mouse, (DWORD)sizeof(st), &st);
+        if (FAILED(hr))
+            return FALSE;
+    }
+
+    uint32_t mask = 0u;
+    for (int b = 5; b < CTRL_MOUSE_BTN_COUNT; ++b) {
+        if ((st.rgbButtons[b] & 0x80u) != 0u)
+            mask |= (1u << b);
+    }
+    *out_mask = mask & ~g_raw_extra_seen_mask;
+    return TRUE;
+}
+
+void controls_capture_extra_mouse_begin(HWND hwnd)
+{
+    g_extra_capture_armed = TRUE;
+    g_extra_capture_bind  = CTRL_BIND_NONE;
+    uint32_t cur = 0u;
+    if (di8_read_extra_mask(hwnd, &cur))
+        g_di8_prev_extra_mask = cur;
+}
+
+uint16_t controls_capture_extra_mouse_poll(HWND hwnd)
+{
+    if (g_extra_capture_bind != CTRL_BIND_NONE) {
+        uint16_t b = g_extra_capture_bind;
+        g_extra_capture_bind  = CTRL_BIND_NONE;
+        g_extra_capture_armed = FALSE;
+        return b;
+    }
+
+    uint32_t cur = 0u;
+    if (di8_read_extra_mask(hwnd, &cur)) {
+        uint32_t pressed = cur & ~g_di8_prev_extra_mask;
+        g_di8_prev_extra_mask = cur;
+        if (g_extra_capture_armed && pressed != 0u) {
+            for (int b = 5; b < CTRL_MOUSE_BTN_COUNT; ++b) {
+                if (pressed & (1u << b)) {
+                    g_extra_capture_armed = FALSE;
+                    return mouse_btn_index_to_bind(b);
+                }
+            }
+        }
+    }
+    return CTRL_BIND_NONE;
+}
+
+static BOOL active_profile_uses_mouse6_plus(void)
+{
+    if (G_GAME_MODE == 0u) {
+        if (g_cfg.fp_profile == CTRL_PROFILE_CLASSIC)
+            return FALSE;
+        const uint16_t *binds = active_fp_binds();
+        for (int i = 0; i < FP_ACT_COUNT; ++i) {
+            if (binds[i] >= CTRL_BIND_MOUSE6 && binds[i] <= CTRL_BIND_MOUSE13)
+                return TRUE;
+        }
+        return FALSE;
+    }
+    if (g_cfg.space_profile == CTRL_PROFILE_CLASSIC)
+        return FALSE;
+    const uint16_t *binds = active_space_binds();
+    for (int i = 0; i < SP_ACT_COUNT; ++i) {
+        if (binds[i] >= CTRL_BIND_MOUSE6 && binds[i] <= CTRL_BIND_MOUSE13)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+void controls_poll_extra_mouse(HWND hwnd)
+{
+    if (!g_init || settings_menu_is_active())
+        return;
+    if (!active_profile_uses_mouse6_plus())
+        return;
+
+    static DWORD s_last_poll_ms = 0u;
+    DWORD now = GetTickCount();
+    if ((DWORD)(now - s_last_poll_ms) < 4u)
+        return;
+    s_last_poll_ms = now;
+
+    uint32_t cur = 0u;
+    if (!di8_read_extra_mask(hwnd, &cur)) {
+        g_di8_prev_extra_mask = 0u;
+        return;
+    }
+    uint32_t prev = g_di8_prev_extra_mask;
+    if (cur == prev)
+        return;
+    g_di8_prev_extra_mask = cur;
+
+    uint32_t pressed  = cur & ~prev;
+    uint32_t released = prev & ~cur;
+    for (int b = 5; b < CTRL_MOUSE_BTN_COUNT; ++b) {
+        if (pressed & (1u << b))
+            dispatch_extra_mouse_btn(hwnd, b, FALSE);
+        if (released & (1u << b))
+            dispatch_extra_mouse_btn(hwnd, b, TRUE);
+    }
+}
+
+void controls_shutdown(void)
+{
+    di8_release();
 }
 
 static const uint16_t *active_fp_binds(void)
@@ -1772,13 +2209,18 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
             *out_res = 0;
             return TRUE;
         }
+        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK) {
+            *out_res = TRUE;
+            return TRUE;
+        }
         if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
             BOOL is_sys = (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP);
             BOOL is_up  = (msg == WM_KEYUP     || msg == WM_SYSKEYUP);
             if (is_sys && *pwParam == VK_F4)
                 return FALSE;
 
-            uint16_t raw_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+            uint16_t orig_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+            uint16_t raw_sc  = controls_extract_key_scancode(*pwParam, *plParam);
             if (*pwParam == VK_ESCAPE || raw_sc == 0x001u)
                 return FALSE;
 
@@ -1789,7 +2231,7 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
                 sc = 0x04Eu;      /* '+' основной клавиатуры */
             else if (raw_sc == 0x00Cu)
                 sc = 0x04Au;      /* '-' основной клавиатуры */
-            if (sc != raw_sc)
+            if (sc != orig_sc)
                 *plParam = (LPARAM)(((DWORD)*plParam & ~0x01FF0000u) | ((DWORD)sc << 16));
 
             if (!is_sys && (*pwParam == 'P' || sc == 0x019u)) {
@@ -1831,25 +2273,36 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
 
     const uint16_t *binds = active_fp_binds();
 
-    if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP) {
-        int btn = (msg == WM_LBUTTONUP) ? 0 : ((msg == WM_RBUTTONUP) ? 1 : 2);
+    if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP) {
+        int btn = (msg == WM_LBUTTONUP) ? 0
+                : ((msg == WM_RBUTTONUP) ? 1
+                : ((msg == WM_MBUTTONUP) ? 2 : xbutton_wparam_to_btn(*pwParam)));
+        LRESULT handled_res = (msg == WM_XBUTTONUP) ? (LRESULT)TRUE : 0;
+        if (btn < 0 || btn >= CTRL_MOUSE_BTN_COUNT) {
+            *out_res = handled_res;
+            return TRUE;
+        }
         if (g_fp_mouse_btn_active[btn] >= 0) {
             int act = g_fp_mouse_btn_active[btn];
             g_fp_mouse_btn_active[btn] = -1;
             if (unpaused) {
                 int move_dir = walk3d_move_dir_for_fp_act(act);
-                if (move_dir >= 0 && walk3d_on_move_key_up(move_dir, out_res))
+                if (move_dir >= 0 && walk3d_on_move_key_up(move_dir, out_res)) {
+                    *out_res = handled_res;
                     return TRUE;
-                if (act == FP_ACT_CLIMB && walk3d_on_climb_key_up(out_res))
+                }
+                if (act == FP_ACT_CLIMB && walk3d_on_climb_key_up(out_res)) {
+                    *out_res = handled_res;
                     return TRUE;
+                }
             }
-            if (btn == 2 && act != FP_ACT_HELMET_TOGGLE && act != FP_ACT_WEAPON_WHEEL)
+            if (btn >= 2 && act != FP_ACT_HELMET_TOGGLE && act != FP_ACT_WEAPON_WHEEL)
                 walk3d_dispatch_sc(fp_act_slot_sc(act), TRUE);
-            *out_res = 0;
+            *out_res = handled_res;
             return TRUE;
         }
-        if (btn == 2) {
-            *out_res = 0;
+        if (btn >= 2) {
+            *out_res = handled_res;
             return TRUE;
         }
         uint16_t mb = (btn == 0) ? CTRL_BIND_LMB : CTRL_BIND_RMB;
@@ -1868,22 +2321,27 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
         return FALSE;
     }
 
-    if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK) {
-        int act = find_fp_action_for_bind(CTRL_BIND_MMB);
-        if (act >= 0) {
-            g_fp_mouse_btn_active[2] = act;
-            if (act == FP_ACT_HELMET_TOGGLE) {
-                walk3d_toggle_helmet();
-            } else if (act != FP_ACT_WEAPON_WHEEL) {
-                if (unpaused) {
-                    int move_dir = walk3d_move_dir_for_fp_act(act);
-                    if (move_dir >= 0)
-                        g_w3d_move_held[move_dir] = TRUE;
+    if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK ||
+        msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) {
+        BOOL is_xbtn = (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK);
+        int btn = is_xbtn ? xbutton_wparam_to_btn(*pwParam) : 2;
+        if (btn >= 2 && btn < CTRL_MOUSE_BTN_COUNT) {
+            int act = find_fp_action_for_bind(mouse_btn_index_to_bind(btn));
+            if (act >= 0) {
+                g_fp_mouse_btn_active[btn] = act;
+                if (act == FP_ACT_HELMET_TOGGLE) {
+                    walk3d_toggle_helmet();
+                } else if (act != FP_ACT_WEAPON_WHEEL) {
+                    if (unpaused) {
+                        int move_dir = walk3d_move_dir_for_fp_act(act);
+                        if (move_dir >= 0)
+                            g_w3d_move_held[move_dir] = TRUE;
+                    }
+                    walk3d_dispatch_sc(fp_act_slot_sc(act), FALSE);
                 }
-                walk3d_dispatch_sc(fp_act_slot_sc(act), FALSE);
             }
         }
-        *out_res = 0;
+        *out_res = is_xbtn ? (LRESULT)TRUE : 0;
         return TRUE;
     }
 
@@ -1937,12 +2395,13 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
         if (is_sys && *pwParam == VK_F4)
             return FALSE;
 
-        uint16_t raw_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+        uint16_t orig_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+        uint16_t raw_sc  = controls_extract_key_scancode(*pwParam, *plParam);
         if (raw_sc == 0x001u || *pwParam == VK_ESCAPE)
             return FALSE;
 
         uint16_t sc = alias_right_key_scancode_fp(raw_sc);
-        if (sc != raw_sc)
+        if (sc != orig_sc)
             *plParam = (LPARAM)(((DWORD)*plParam & ~0x01FF0000u) | ((DWORD)sc << 16));
 
         int act = find_fp_action_for_bind(sc);
@@ -1975,6 +2434,61 @@ static BOOL handle_walk3d_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LP
     }
 
     return FALSE;
+}
+
+static void dispatch_extra_mouse_btn(HWND hwnd, int btn, BOOL is_up)
+{
+    if (btn < 3 || btn >= CTRL_MOUSE_BTN_COUNT)
+        return;
+
+    if (G_GAME_MODE == 0u) {
+        if (!is_walk3d_gameplay_active() || g_cfg.fp_profile == CTRL_PROFILE_CLASSIC)
+            return;
+        BOOL unpaused = (*(const volatile DWORD *)(g_walk3d_base + WALK3D_RVA_PAUSE_FLAG) == 0u);
+        LRESULT dummy = 0;
+        if (is_up) {
+            if (g_fp_mouse_btn_active[btn] >= 0) {
+                int act = g_fp_mouse_btn_active[btn];
+                g_fp_mouse_btn_active[btn] = -1;
+                if (unpaused) {
+                    int move_dir = walk3d_move_dir_for_fp_act(act);
+                    if (move_dir >= 0 && walk3d_on_move_key_up(move_dir, &dummy))
+                        return;
+                    if (act == FP_ACT_CLIMB && walk3d_on_climb_key_up(&dummy))
+                        return;
+                }
+                if (act != FP_ACT_HELMET_TOGGLE && act != FP_ACT_WEAPON_WHEEL)
+                    walk3d_dispatch_sc(fp_act_slot_sc(act), TRUE);
+            }
+        } else {
+            int act = find_fp_action_for_bind(mouse_btn_index_to_bind(btn));
+            if (act >= 0) {
+                g_fp_mouse_btn_active[btn] = act;
+                if (act == FP_ACT_HELMET_TOGGLE) {
+                    walk3d_toggle_helmet();
+                } else if (act != FP_ACT_WEAPON_WHEEL) {
+                    if (unpaused) {
+                        int move_dir = walk3d_move_dir_for_fp_act(act);
+                        if (move_dir >= 0)
+                            g_w3d_move_held[move_dir] = TRUE;
+                    }
+                    walk3d_dispatch_sc(fp_act_slot_sc(act), FALSE);
+                }
+            }
+        }
+        return;
+    }
+
+    if (!g_ctrl_set_loaded || !is_space_gameplay_active() || g_cfg.space_profile == CTRL_PROFILE_CLASSIC)
+        return;
+
+    LRESULT dummy = 0;
+    if (is_up) {
+        handle_mouse_button_up(hwnd, btn, &dummy);
+    } else if (!energy_wheel_is_active()) {
+        int act = find_action_for_bind(mouse_btn_index_to_bind(btn));
+        activate_mouse_button_down(hwnd, btn, act, &dummy);
+    }
 }
 
 BOOL controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM *plParam, LRESULT *out_res)
@@ -2014,8 +2528,15 @@ BOOL controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM 
         g_manual_paused_by_wheel = FALSE;
         if (energy_wheel_is_active())
             energy_wheel_cancel();
+        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK) {
+            *out_res = TRUE;
+            return TRUE;
+        }
         if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
-            uint16_t sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+            uint16_t orig_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+            uint16_t sc = controls_extract_key_scancode(*pwParam, *plParam);
+            if (sc != orig_sc)
+                *plParam = (LPARAM)(((DWORD)*plParam & ~0x01FF0000u) | ((DWORD)sc << 16));
             DWORD accel_sc = *(const volatile DWORD *)PV(k_parkan_addrs[SP_ACT_ACCEL]);
             DWORD decel_sc = *(const volatile DWORD *)PV(k_parkan_addrs[SP_ACT_DECEL]);
             if (sc == accel_sc || sc == decel_sc) {
@@ -2057,12 +2578,20 @@ BOOL controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM 
         return handle_mouse_button_up(hwnd, 1, out_res);
     if (msg == WM_MBUTTONUP)
         return handle_mouse_button_up(hwnd, 2, out_res);
+    if (msg == WM_XBUTTONUP) {
+        int btn = xbutton_wparam_to_btn(*pwParam);
+        if (btn >= 3)
+            handle_mouse_button_up(hwnd, btn, out_res);
+        *out_res = TRUE;
+        return TRUE;
+    }
 
     if (energy_wheel_is_active() &&
         (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
          msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDBLCLK ||
+         msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK ||
          msg == WM_MOUSEWHEEL)) {
-        *out_res = 0;
+        *out_res = (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) ? (LRESULT)TRUE : 0;
         return TRUE;
     }
 
@@ -2103,9 +2632,19 @@ BOOL controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM 
         return FALSE;
     }
 
-    if (msg == WM_MBUTTONDOWN) {
+    if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK) {
         int act = find_action_for_bind(CTRL_BIND_MMB);
         return activate_mouse_button_down(hwnd, 2, act, out_res);
+    }
+
+    if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) {
+        int btn = xbutton_wparam_to_btn(*pwParam);
+        if (btn >= 3) {
+            int act = find_action_for_bind(mouse_btn_index_to_bind(btn));
+            activate_mouse_button_down(hwnd, btn, act, out_res);
+        }
+        *out_res = TRUE;
+        return TRUE;
     }
 
     if (msg == WM_MOUSEWHEEL) {
@@ -2133,9 +2672,10 @@ BOOL controls_handle_wndproc_msg(HWND hwnd, UINT *pmsg, WPARAM *pwParam, LPARAM 
     }
 
     if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
-        uint16_t raw_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+        uint16_t orig_sc = (uint16_t)(((DWORD)*plParam >> 16) & 0x1FFu);
+        uint16_t raw_sc  = controls_extract_key_scancode(*pwParam, *plParam);
         uint16_t sc = alias_right_key_scancode(raw_sc);
-        if (sc != raw_sc) {
+        if (sc != orig_sc) {
             DWORD next_lp = ((DWORD)*plParam & ~0x01FF0000u) | ((DWORD)sc << 16);
             *plParam = (LPARAM)next_lp;
         }
@@ -2217,7 +2757,16 @@ void controls_on_focus_lost(HWND hwnd)
     energy_wheel_cancel();
     if (g_cfg.space_profile != CTRL_PROFILE_CLASSIC)
         set_space_manual_flight(FALSE, FALSE);
-    for (int b = 0; b < 3; ++b) {
+    g_extra_capture_armed = FALSE;
+    g_extra_capture_bind  = CTRL_BIND_NONE;
+    g_di8_prev_extra_mask = 0u;
+    for (int i = 0; i < RAW_EXTRA_MAX_DEVS; ++i)
+        g_raw_extra_devs[i].prev_extra_mask = 0u;
+    if (g_di8_mouse) {
+        void **vt = *(void ***)g_di8_mouse;
+        ((HRESULT (WINAPI *)(void *))vt[8])(g_di8_mouse); /* Unacquire */
+    }
+    for (int b = 0; b < CTRL_MOUSE_BTN_COUNT; ++b) {
         if (g_mouse_btn_active[b] >= 0) {
             int act = g_mouse_btn_active[b];
             g_mouse_btn_active[b] = -1;
@@ -2226,7 +2775,7 @@ void controls_on_focus_lost(HWND hwnd)
                 dispatch_space_action(hwnd, act, TRUE, FALSE);
         }
     }
-    for (int b = 0; b < 3; ++b) {
+    for (int b = 0; b < CTRL_MOUSE_BTN_COUNT; ++b) {
         if (g_fp_mouse_btn_active[b] >= 0) {
             int act = g_fp_mouse_btn_active[b];
             g_fp_mouse_btn_active[b] = -1;
