@@ -33,8 +33,11 @@ extern "C" {
 #define CTRL_SENS_DEFAULT_PCT 100
 #define CTRL_SENS_STEP_PCT    10
 
+#define CTRL_FPS_INI_MIN        1
+#define CTRL_FPS_INI_MAX        99
+
 #define CTRL_WALK3D_FPS_MIN     25
-#define CTRL_WALK3D_FPS_MAX     45
+#define CTRL_WALK3D_FPS_MAX     40
 #define CTRL_WALK3D_FPS_DEFAULT 35
 #define CTRL_WALK3D_FPS_STEP    1
 
@@ -122,6 +125,7 @@ void     controls_config_init(void);
 void     controls_config_get(ControlsConfig *out);
 void     controls_config_set(const ControlsConfig *cfg);
 int      controls_get_space_fps(void);
+int      controls_get_walk3d_fps(void);
 void     controls_apply_to_parkan(void);
 void     controls_init_walk3d(void);
 void     controls_apply_to_walk3d(void);

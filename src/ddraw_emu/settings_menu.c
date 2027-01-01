@@ -1284,9 +1284,14 @@ static void draw_discrete_slider_row(const NgiApi *ngi, void *svrt, int row_1bas
     ngi->vrtRectangle(svrt, cols->bg,     spec->x0 - 1, row_top + 3, spec->x1 + 1, row_top + 11);
 
     int cell_count = (spec->max_val - spec->min_val) / spec->step_val + 1;
-    int active_idx = (val - spec->min_val) / spec->step_val;
-    if (active_idx < 0) active_idx = 0;
-    if (active_idx >= cell_count) active_idx = cell_count - 1;
+    BOOL in_range = (val >= spec->min_val && val <= spec->max_val);
+    int active_idx;
+    if (val < spec->min_val)
+        active_idx = -1;
+    else if (val > spec->max_val)
+        active_idx = cell_count - 1;
+    else
+        active_idx = (val - spec->min_val) / spec->step_val;
 
     int fill_col = is_hovered ? cols->fill_hov : cols->fill_norm;
     for (int i = 0; i < cell_count; ++i) {
@@ -1308,13 +1313,15 @@ static void draw_discrete_slider_row(const NgiApi *ngi, void *svrt, int row_1bas
         }
     }
 
-    int ax0 = spec->x0 + 1 + active_idx * spec->step_px;
-    int ax1 = ax0 + spec->seg_w;
-    int fcol = is_hovered ? cols->sel_frame_hov : cols->sel_frame_norm;
-    ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 1,  ax1 + 1, row_top + 2);
-    ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 12, ax1 + 1, row_top + 13);
-    ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 2,  ax0 - 1, row_top + 12);
-    ngi->vrtRectangle(svrt, fcol, ax1 + 1, row_top + 2,  ax1 + 1, row_top + 12);
+    if (in_range) {
+        int ax0 = spec->x0 + 1 + active_idx * spec->step_px;
+        int ax1 = ax0 + spec->seg_w;
+        int fcol = is_hovered ? cols->sel_frame_hov : cols->sel_frame_norm;
+        ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 1,  ax1 + 1, row_top + 2);
+        ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 12, ax1 + 1, row_top + 13);
+        ngi->vrtRectangle(svrt, fcol, ax0 - 1, row_top + 2,  ax0 - 1, row_top + 12);
+        ngi->vrtRectangle(svrt, fcol, ax1 + 1, row_top + 2,  ax1 + 1, row_top + 12);
+    }
 
     const char *fmt = (spec->unit_fmt && spec->unit_fmt[0]) ? spec->unit_fmt : S_TICKS_FMT;
     char pct_text[16];
@@ -1502,7 +1509,7 @@ static void run_gameplay_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void 
         16, 22, NULL
     };
     static const DiscreteSliderSpec walk3d_spec = {
-        282, 450, 276, 456, 460,
+        282, 410, 276, 416, 460,
         CTRL_WALK3D_FPS_MIN, CTRL_WALK3D_FPS_MAX, CTRL_WALK3D_FPS_STEP, 8, 5,
         25, 35, NULL
     };

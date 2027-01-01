@@ -471,19 +471,19 @@ static int clamp_sens_pct(int v)
 
 static int clamp_walk3d_fps(int v)
 {
-    if (v < CTRL_WALK3D_FPS_MIN)
-        return CTRL_WALK3D_FPS_MIN;
-    if (v > CTRL_WALK3D_FPS_MAX)
-        return CTRL_WALK3D_FPS_MAX;
+    if (v < CTRL_FPS_INI_MIN)
+        return CTRL_FPS_INI_MIN;
+    if (v > CTRL_FPS_INI_MAX)
+        return CTRL_FPS_INI_MAX;
     return v;
 }
 
 static int clamp_space_fps(int v)
 {
-    if (v < CTRL_SPACE_FPS_MIN)
-        return CTRL_SPACE_FPS_MIN;
-    if (v > CTRL_SPACE_FPS_MAX)
-        return CTRL_SPACE_FPS_MAX;
+    if (v < CTRL_FPS_INI_MIN)
+        return CTRL_FPS_INI_MIN;
+    if (v > CTRL_FPS_INI_MAX)
+        return CTRL_FPS_INI_MAX;
     return v;
 }
 
@@ -693,6 +693,13 @@ int controls_get_space_fps(void)
     if (!g_init)
         controls_config_init();
     return clamp_space_fps(g_cfg.space_fps);
+}
+
+int controls_get_walk3d_fps(void)
+{
+    if (!g_init)
+        controls_config_init();
+    return clamp_walk3d_fps(g_cfg.walk3d_fps);
 }
 
 void controls_config_set(const ControlsConfig *cfg)

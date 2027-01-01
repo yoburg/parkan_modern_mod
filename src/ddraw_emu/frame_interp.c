@@ -1076,25 +1076,21 @@ BOOL frame_interp_w3d_commit_and_render(HWND hwnd, int rt_w, int rt_h, int lo_w,
     extract_viewmat_quat(g_w3d_rec_cam.view_mat, &q_new, &det_new);
 
     BOOL was_w3d = (g_active_mode == FI_MODE_WALK3D);
-    if (was_w3d) {
-        double dt = (double)(now_qpc.QuadPart - g_sim_start_qpc);
-        double min_dt = 0.015 * (double)g_qpc_freq.QuadPart;
-        double max_dt = 0.060 * (double)g_qpc_freq.QuadPart;
-        if (g_sim_period_qpc <= 0.0) {
-            ControlsConfig ccfg;
-            controls_config_get(&ccfg);
-            int wfps = (ccfg.walk3d_fps >= CTRL_WALK3D_FPS_MIN && ccfg.walk3d_fps <= CTRL_WALK3D_FPS_MAX)
-                       ? ccfg.walk3d_fps : CTRL_WALK3D_FPS_DEFAULT;
-            g_sim_period_qpc = (double)g_qpc_freq.QuadPart / (double)wfps;
-        } else if (dt >= min_dt && dt <= max_dt) {
-            g_sim_period_qpc = 0.8 * g_sim_period_qpc + 0.2 * dt;
+    {
+        int wfps = controls_get_walk3d_fps();
+        double nominal = (double)g_qpc_freq.QuadPart / (double)wfps;
+        if (was_w3d) {
+            double dt = (double)(now_qpc.QuadPart - g_sim_start_qpc);
+            double min_dt = 0.5 * nominal;
+            double max_dt = 1.6 * nominal;
+            if (g_sim_period_qpc <= 0.0) {
+                g_sim_period_qpc = nominal;
+            } else if (dt >= min_dt && dt <= max_dt) {
+                g_sim_period_qpc = 0.8 * g_sim_period_qpc + 0.2 * dt;
+            }
+        } else {
+            g_sim_period_qpc = nominal;
         }
-    } else {
-        ControlsConfig ccfg;
-        controls_config_get(&ccfg);
-        int wfps = (ccfg.walk3d_fps >= CTRL_WALK3D_FPS_MIN && ccfg.walk3d_fps <= CTRL_WALK3D_FPS_MAX)
-                   ? ccfg.walk3d_fps : CTRL_WALK3D_FPS_DEFAULT;
-        g_sim_period_qpc = (double)g_qpc_freq.QuadPart / (double)wfps;
     }
 
     if (was_w3d && det_new == g_w3d_det_curr) {
@@ -2150,19 +2146,21 @@ BOOL frame_interp_space_commit_and_render(HWND hwnd, int rt_w, int rt_h, int lo_
 
     snapshot_space_curr_state_locked();
 
-    if (was_space) {
-        double dt = (double)(now_qpc.QuadPart - g_sim_start_qpc);
-        double min_dt = 0.020 * (double)g_qpc_freq.QuadPart;
-        double max_dt = 0.090 * (double)g_qpc_freq.QuadPart;
-        if (g_sim_period_qpc <= 0.0) {
-            int sp_fps = controls_get_space_fps();
-            g_sim_period_qpc = (double)g_qpc_freq.QuadPart / (double)sp_fps;
-        } else if (dt >= min_dt && dt <= max_dt) {
-            g_sim_period_qpc = 0.8 * g_sim_period_qpc + 0.2 * dt;
-        }
-    } else {
+    {
         int sp_fps = controls_get_space_fps();
-        g_sim_period_qpc = (double)g_qpc_freq.QuadPart / (double)sp_fps;
+        double nominal = (double)g_qpc_freq.QuadPart / (double)sp_fps;
+        if (was_space) {
+            double dt = (double)(now_qpc.QuadPart - g_sim_start_qpc);
+            double min_dt = 0.5 * nominal;
+            double max_dt = 1.6 * nominal;
+            if (g_sim_period_qpc <= 0.0) {
+                g_sim_period_qpc = nominal;
+            } else if (dt >= min_dt && dt <= max_dt) {
+                g_sim_period_qpc = 0.8 * g_sim_period_qpc + 0.2 * dt;
+            }
+        } else {
+            g_sim_period_qpc = nominal;
+        }
     }
 
     memset(g_sp_obj_delta_valid, 0, sizeof(g_sp_obj_delta_valid));
