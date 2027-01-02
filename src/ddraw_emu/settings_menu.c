@@ -1175,11 +1175,11 @@ static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, voi
         296, 476, 288, 484, 488,
         DIFFICULTY_MISSION_MIN_PCT, DIFFICULTY_MISSION_MAX_PCT, DIFFICULTY_MISSION_STEP_PCT, 4, 2
     };
-    static const SliderSpec pirate_arrival_spec = {
+    const SliderSpec pirate_arrival_spec = {
         296, 476, 288, 484, 488,
         0, 100, 100, 36, 30, NULL, S_TOGGLE_OFF, S_TOGGLE_ON
     };
-    static const SliderSpec *const row_specs[8] = {
+    const SliderSpec *const row_specs[8] = {
         &dmg_spec, &dmg_spec, &dmg_spec, &dmg_spec, &pirate_spec,
         &pirate_arrival_spec, &drop_spec, &mission_spec
     };
