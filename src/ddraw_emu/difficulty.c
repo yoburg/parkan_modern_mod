@@ -145,7 +145,6 @@ static int g_walk3d_last_fuel_amt    = 0;
 static int g_walk3d_fuel_raw_amt     = 0;
 static int g_walk3d_fuel_scaled_amt  = 0;
 static BOOL g_walk3d_fuel_amount_valid = FALSE;
-static LONG g_pirate_spawn_trace_count = 0;
 
 static void install_walk3d_drop_hooks(void);
 
@@ -1686,17 +1685,8 @@ static int scale_pirate_count(int raw_count, int pct)
 
 static int __cdecl hook_space_spawn_fleet(int planet_ent, int count, int role)
 {
-    if (role == 2) {
-        if (!g_cfg.pirate_arrival_enabled) {
-            int raw_count = count;
-            count = 0;
-            if (InterlockedIncrement(&g_pirate_spawn_trace_count) <= 16)
-                pirate_arrival_trace("suppressed role-2 fleet: planet=%d count=%d",
-                                     planet_ent, raw_count);
-        } else if (count > 0) {
-            count = scale_pirate_count(count, g_cfg.pirate_count);
-        }
-    }
+    if (role == 2 && count > 0)
+        count = scale_pirate_count(count, g_cfg.pirate_count);
     return g_spawn_fleet_orig(planet_ent, count, role);
 }
 
