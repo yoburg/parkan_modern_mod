@@ -141,6 +141,8 @@ static int g_walk3d_fuel_raw_amt     = 0;
 static int g_walk3d_fuel_scaled_amt  = 0;
 static BOOL g_walk3d_fuel_amount_valid = FALSE;
 
+static void install_walk3d_drop_hooks(void);
+
 static void init_ini_path(void)
 {
     char exe[MAX_PATH] = {0};
@@ -248,7 +250,7 @@ static void __cdecl walk3d_update_fuel_display_amount_c(void)
 
     volatile int *fuel_amt = (volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
     int current_amt = *fuel_amt;
-    if (!g_walk3d_fuel_amount_valid || current_amt != g_walk3d_fuel_scaled_amt) {
+    if (!g_walk3d_fuel_amount_valid) {
         g_walk3d_fuel_raw_amt = current_amt;
         g_walk3d_fuel_amount_valid = TRUE;
     }
@@ -256,6 +258,18 @@ static void __cdecl walk3d_update_fuel_display_amount_c(void)
     g_walk3d_fuel_scaled_amt = predict_scaled_qty(g_walk3d_fuel_raw_amt, g_cfg.resource_drop);
     *fuel_amt = g_walk3d_fuel_scaled_amt;
     g_walk3d_last_fuel_amt = g_walk3d_fuel_scaled_amt;
+}
+
+void difficulty_walk3d_on_level_init(void)
+{
+    if (g_walk3d_drop_base == 0)
+        install_walk3d_drop_hooks();
+    if (g_walk3d_drop_base == 0)
+        return;
+
+    g_walk3d_fuel_raw_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+    g_walk3d_fuel_amount_valid = TRUE;
+    walk3d_update_fuel_display_amount_c();
 }
 
 /* ==================== Космос (PARKAN.EXE) ==================== */
