@@ -384,7 +384,7 @@ static BYTE *read_scenario_field(const BYTE **cursor, const BYTE *end,
     return digit;
 }
 
-static BOOL disable_hunters_appear_event(void *resource)
+static BOOL set_hunters_appear_event(void *resource, BOOL enabled)
 {
     if (!resource)
         return TRUE;
@@ -408,27 +408,26 @@ static BOOL disable_hunters_appear_event(void *resource)
         *delay_value != '5' ||
         (*object_count_value != '0' && *object_count_value != '3'))
         return FALSE;
-    if (*permission_value == '0' && *object_count_value == '0')
+    BYTE permission = enabled ? '1' : '0';
+    BYTE object_count = enabled ? '3' : '0';
+    if (*permission_value == permission && *object_count_value == object_count)
         return TRUE;
 
-    /* A zero object count makes the trailing records inert without changing resource size. */
     DWORD old_protect = 0;
     if (!VirtualProtect(permission_value, sizeof(*permission_value),
                         PAGE_READWRITE, &old_protect))
         return FALSE;
-    *permission_value = '0';
+    *permission_value = permission;
     DWORD ignored_protect = 0;
     VirtualProtect(permission_value, sizeof(*permission_value),
                    old_protect, &ignored_protect);
 
-    if (*object_count_value != '0') {
-        if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
-                            PAGE_READWRITE, &old_protect))
-            return FALSE;
-        *object_count_value = '0';
-        VirtualProtect(object_count_value, sizeof(*object_count_value),
-                       old_protect, &ignored_protect);
-    }
+    if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
+                        PAGE_READWRITE, &old_protect))
+        return FALSE;
+    *object_count_value = object_count;
+    VirtualProtect(object_count_value, sizeof(*object_count_value),
+                   old_protect, &ignored_protect);
     return TRUE;
 }
 
@@ -437,8 +436,8 @@ static void * __stdcall hook_rs_load(void *lib, int index)
     if (!g_rs_load_orig)
         return NULL;
     void *resource = g_rs_load_orig(lib, index);
-    if (!g_cfg.pirate_arrival_enabled && (index == 0 || index == 5))
-        disable_hunters_appear_event(resource);
+    if (index == 0 || index == 5)
+        set_hunters_appear_event(resource, g_cfg.pirate_arrival_enabled);
     return resource;
 }
 
