@@ -137,7 +137,6 @@ static int g_walk3d_robot_drop_qty[WALK3D_MAX_ROBOTS];
 static int g_walk3d_pickup_qty[WALK3D_MAX_OBJS];
 static int g_walk3d_pending_drop_qty = 0;
 static int g_walk3d_last_fuel_amt    = 0;
-static int g_walk3d_base_fuel_amt    = 0;
 
 static void init_ini_path(void)
 {
@@ -238,14 +237,13 @@ static BOOL write_code_bytes(void *addr, const void *data, size_t len)
     return TRUE;
 }
 
-static void walk3d_update_fuel_display_amount(void)
+static void __cdecl walk3d_update_fuel_display_amount_c(void)
 {
-    if (g_walk3d_drop_base == 0 || g_walk3d_base_fuel_amt <= 0)
+    if (g_walk3d_drop_base == 0)
         return;
 
-    int display_amt = predict_scaled_qty(g_walk3d_base_fuel_amt, g_cfg.resource_drop);
-    write_code_bytes((void *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT),
-                     &display_amt, sizeof(display_amt));
+    int raw_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+    g_walk3d_last_fuel_amt = predict_scaled_qty(raw_amt, g_cfg.resource_drop);
 }
 
 /* ==================== Космос (PARKAN.EXE) ==================== */
@@ -1016,6 +1014,21 @@ static __declspec(naked) void walk3d_record_spawn_slot_jul97_thunk(void)
     }
 }
 
+static __declspec(naked) void walk3d_hud_fuel_thunk(void)
+{
+    __asm {
+        pushfd
+        push eax
+        push edx
+        call walk3d_update_fuel_display_amount_c
+        pop  edx
+        pop  eax
+        popfd
+        mov  ecx, dword ptr [g_walk3d_last_fuel_amt]
+        ret
+    }
+}
+
 static void __cdecl walk3d_pickup_transfer_c(int item_id, uintptr_t edi_obj_plus_8c)
 {
     if (g_walk3d_drop_base == 0)
@@ -1026,7 +1039,7 @@ static void __cdecl walk3d_pickup_transfer_c(int item_id, uintptr_t edi_obj_plus
     FnWalkInvOp add_plr = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_ADD_PLR_INV);
 
     if (item_id == 8) {
-        int vanilla_amt = g_walk3d_base_fuel_amt;
+        int vanilla_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
         int add_amt = vanilla_amt;
         if (vanilla_amt > 0 && g_cfg.resource_drop != DIFFICULTY_DROP_DEFAULT_PCT) {
             add_amt = scale_qty_stochastic(vanilla_amt, g_cfg.resource_drop, fn_rand);
@@ -1153,8 +1166,7 @@ static void install_walk3d_drop_hooks(void)
         g_walk3d_robot_drop_qty[i] = -1;
     memset(g_walk3d_pickup_qty, 0, sizeof(g_walk3d_pickup_qty));
     g_walk3d_pending_drop_qty = 0;
-    g_walk3d_base_fuel_amt    = *(const int *)(base + WALK3D_RVA_FUEL_UNIT);
-    g_walk3d_last_fuel_amt    = g_walk3d_base_fuel_amt;
+    g_walk3d_last_fuel_amt    = 0;
     g_walk3d_drop_base        = base;
 
     BYTE patch_ammo[20];
@@ -1197,9 +1209,10 @@ static void install_walk3d_drop_hooks(void)
     patch_pickup[7] = 0x83; patch_pickup[8] = 0xC4; patch_pickup[9] = 0x08;
 
     BYTE patch_hud_fuel[6];
-    uintptr_t p_last_fuel = (uintptr_t)&g_walk3d_last_fuel_amt;
-    patch_hud_fuel[0] = 0x8B; patch_hud_fuel[1] = 0x0D;
-    memcpy(patch_hud_fuel + 2, &p_last_fuel, sizeof(p_last_fuel));
+    patch_hud_fuel[0] = 0xE8;
+    rel = (int32_t)((uintptr_t)walk3d_hud_fuel_thunk - (uintptr_t)(p_hud_fuel + 5));
+    memcpy(patch_hud_fuel + 1, &rel, sizeof(rel));
+    patch_hud_fuel[5] = 0x90;
 
     if (write_code_bytes(p_ammo, patch_ammo, sizeof(patch_ammo)) &&
         write_code_bytes(p_rob_inv, patch_rob_inv, sizeof(patch_rob_inv)) &&
@@ -1208,7 +1221,6 @@ static void install_walk3d_drop_hooks(void)
         write_code_bytes(p_pickup, patch_pickup, sizeof(patch_pickup)) &&
         write_code_bytes(p_hud_fuel, patch_hud_fuel, sizeof(patch_hud_fuel))) {
         g_walk3d_drop_hooked = TRUE;
-        walk3d_update_fuel_display_amount();
     }
 }
 
@@ -1501,8 +1513,6 @@ void difficulty_set(const DifficultyConfig *cfg)
 
     g_cfg = next;
     save_config_to_ini(&g_cfg);
-
-    walk3d_update_fuel_display_amount();
 
     if (mission_changed)
         refresh_active_mission_reward();
