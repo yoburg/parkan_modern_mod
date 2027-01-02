@@ -21,7 +21,6 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -158,44 +157,6 @@ static void init_ini_path(void)
             _snprintf_s(g_ini_path, sizeof(g_ini_path), _TRUNCATE, "%ssetting.ini", exe);
         }
     }
-}
-
-static void pirate_arrival_trace(const char *format, ...)
-{
-    char path[MAX_PATH] = {0};
-    DWORD exe_len = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (!exe_len || exe_len >= MAX_PATH)
-        return;
-    path[exe_len] = '\0';
-    char *slash = strrchr(path, '\\');
-    if (!slash)
-        return;
-    slash[1] = '\0';
-    size_t path_len = strlen(path);
-    _snprintf_s(path + path_len, sizeof(path) - path_len, _TRUNCATE, "ddraw_pirate.log");
-
-    char message[256];
-    va_list args;
-    va_start(args, format);
-    _vsnprintf_s(message, sizeof(message), _TRUNCATE, format, args);
-    va_end(args);
-
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    char line[320];
-    int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
-                          "[%02u:%02u:%02u.%03u] %s\r\n",
-                          now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, message);
-    if (len <= 0)
-        return;
-
-    HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE)
-        return;
-    DWORD written = 0;
-    WriteFile(file, line, (DWORD)len, &written, NULL);
-    CloseHandle(file);
 }
 
 static int clamp_range_step(int val, int min_v, int max_v, int step_v)
@@ -425,24 +386,17 @@ static BYTE *read_scenario_field(const BYTE **cursor, const BYTE *end,
 
 static BOOL disable_hunters_appear_event(void *resource)
 {
-    if (!resource) {
-        pirate_arrival_trace("scenario resource is null");
+    if (!resource)
         return TRUE;
-    }
 
     const BYTE *data = (const BYTE *)resource;
     size_t data_len = readable_range_size(resource, 2048u);
-    if (!data_len) {
-        pirate_arrival_trace("scenario resource is unreadable: %p", resource);
+    if (!data_len)
         return TRUE;
-    }
     static const char marker[] = "(EVENT_HUNTERS_APPEAR)";
     const BYTE *event = find_bytes_bounded(data, data_len, marker, sizeof(marker) - 1u);
-    if (!event) {
-        pirate_arrival_trace("hunter event marker missing: index data=%p bytes=%u",
-                             resource, (unsigned)data_len);
+    if (!event)
         return TRUE;
-    }
 
     const BYTE *end = data + data_len;
     const BYTE *cursor = event;
@@ -452,22 +406,16 @@ static BOOL disable_hunters_appear_event(void *resource)
     if (!permission_value || !delay_value || !object_count_value ||
         (*permission_value != '0' && *permission_value != '1') ||
         *delay_value != '5' ||
-        (*object_count_value != '0' && *object_count_value != '3')) {
-        pirate_arrival_trace("hunter event fields did not match in resource=%p", resource);
+        (*object_count_value != '0' && *object_count_value != '3'))
         return FALSE;
-    }
-    if (*permission_value == '0' && *object_count_value == '0') {
-        pirate_arrival_trace("hunter event already disabled in resource=%p", resource);
+    if (*permission_value == '0' && *object_count_value == '0')
         return TRUE;
-    }
 
     /* A zero object count makes the trailing records inert without changing resource size. */
     DWORD old_protect = 0;
     if (!VirtualProtect(permission_value, sizeof(*permission_value),
-                        PAGE_READWRITE, &old_protect)) {
-        pirate_arrival_trace("could not write hunter event permission in resource=%p", resource);
+                        PAGE_READWRITE, &old_protect))
         return FALSE;
-    }
     *permission_value = '0';
     DWORD ignored_protect = 0;
     VirtualProtect(permission_value, sizeof(*permission_value),
@@ -475,15 +423,12 @@ static BOOL disable_hunters_appear_event(void *resource)
 
     if (*object_count_value != '0') {
         if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
-                            PAGE_READWRITE, &old_protect)) {
-            pirate_arrival_trace("could not write hunter event object count in resource=%p", resource);
+                            PAGE_READWRITE, &old_protect))
             return FALSE;
-        }
         *object_count_value = '0';
         VirtualProtect(object_count_value, sizeof(*object_count_value),
                        old_protect, &ignored_protect);
     }
-    pirate_arrival_trace("hunter event disabled in resource=%p", resource);
     return TRUE;
 }
 
@@ -492,12 +437,8 @@ static void * __stdcall hook_rs_load(void *lib, int index)
     if (!g_rs_load_orig)
         return NULL;
     void *resource = g_rs_load_orig(lib, index);
-    if (!g_cfg.pirate_arrival_enabled && (index == 0 || index == 5)) {
-        BOOL handled = disable_hunters_appear_event(resource);
-        pirate_arrival_trace("rsLoad index=%d resource=%p handled=%d", index, resource, handled);
-        if (!handled)
-            OutputDebugStringA("Parkan: found an invalid pirate arrival scenario resource.\n");
-    }
+    if (!g_cfg.pirate_arrival_enabled && (index == 0 || index == 5))
+        disable_hunters_appear_event(resource);
     return resource;
 }
 
@@ -507,21 +448,13 @@ static void install_pirate_arrival_hooks(void)
         return;
 
     void **slot = find_ngi_import_slot(GetModuleHandleA(NULL), "rsLoad");
-    if (!slot || *slot == (void *)hook_rs_load) {
-        pirate_arrival_trace("rsLoad hook installation failed: import slot not found");
-        OutputDebugStringA("Parkan: could not resolve the NGI32 rsLoad import.\n");
+    if (!slot || *slot == (void *)hook_rs_load)
         return;
-    }
 
     void *original = NULL;
-    if (!replace_import_slot(slot, (void *)hook_rs_load, &original)) {
-        pirate_arrival_trace("rsLoad hook installation failed: VirtualProtect failed");
-        OutputDebugStringA("Parkan: could not install the NGI32 rsLoad hook.\n");
+    if (!replace_import_slot(slot, (void *)hook_rs_load, &original))
         return;
-    }
     g_rs_load_orig = (FnRsLoad)original;
-    pirate_arrival_trace("rsLoad hook installed slot=%p original=%p",
-                         (void *)slot, original);
 }
 
 static void __cdecl walk3d_update_fuel_display_amount_c(void)
@@ -1706,23 +1639,16 @@ static void install_parkan_pirate_hooks(void)
     };
     size_t steal = is_fe ? 7u : 6u;
     if (is_fe) {
-        if (!verify_code_bytes(p_fn, exp_fn_fe, sizeof(exp_fn_fe))) {
-            pirate_arrival_trace("fleet hook signature mismatch at %p (first edition)",
-                                 (void *)p_fn);
+        if (!verify_code_bytes(p_fn, exp_fn_fe, sizeof(exp_fn_fe)))
             return;
-        }
     } else {
-        if (!verify_code_bytes(p_fn, exp_fn_std, sizeof(exp_fn_std))) {
-            pirate_arrival_trace("fleet hook signature mismatch at %p", (void *)p_fn);
+        if (!verify_code_bytes(p_fn, exp_fn_std, sizeof(exp_fn_std)))
             return;
-        }
     }
 
     BYTE *tramp = (BYTE *)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tramp) {
-        pirate_arrival_trace("fleet hook trampoline allocation failed");
+    if (!tramp)
         return;
-    }
 
     memcpy(tramp, p_fn, steal);
     tramp[steal] = 0xE9;
@@ -1741,9 +1667,7 @@ static void install_parkan_pirate_hooks(void)
 
     if (write_code_bytes(p_fn, patch, steal)) {
         g_parkan_pirate_hooked = TRUE;
-        pirate_arrival_trace("fleet hook installed at %p", (void *)p_fn);
     } else {
-        pirate_arrival_trace("fleet hook patch failed at %p", (void *)p_fn);
         VirtualFree(tramp, 0, MEM_RELEASE);
         g_spawn_fleet_tramp = NULL;
         g_spawn_fleet_orig  = NULL;
@@ -1784,8 +1708,6 @@ void difficulty_init(void)
         g_cfg.pirate_count   = clamp_pirate_pct((int)GetPrivateProfileIntA("Difficulty", "PirateCount", DIFFICULTY_PIRATE_DEFAULT_PCT, g_ini_path));
         g_cfg.pirate_arrival_enabled = GetPrivateProfileIntA(
             "Difficulty", "PirateArrivalAttacks", DIFFICULTY_PIRATE_ARRIVAL_DEFAULT, g_ini_path) != 0;
-        pirate_arrival_trace("config PirateArrivalAttacks=%d",
-                             g_cfg.pirate_arrival_enabled ? 1 : 0);
         g_cfg.resource_drop  = clamp_drop_pct((int)GetPrivateProfileIntA("Difficulty", "ResourceDrop", DIFFICULTY_DROP_DEFAULT_PCT, g_ini_path));
         g_cfg.mission_reward = clamp_mission_pct((int)GetPrivateProfileIntA("Difficulty", "MissionReward", DIFFICULTY_MISSION_DEFAULT_PCT, g_ini_path));
     }

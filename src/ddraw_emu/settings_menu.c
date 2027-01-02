@@ -103,7 +103,7 @@ void          settings_menu_patch_font_glyph_color(void *font_ptr, BYTE ch, BYTE
 #define S_DIFF_WALK_IN   LSTR("\xCF\xEE\xEB\xF3\xF7\xE0\xE5\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Incoming Damage (On Foot)")
 #define S_DIFF_WALK_OUT  LSTR("\xCD\xE0\xED\xEE\xF1\xE8\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Outgoing Damage (On Foot)")
 #define S_DIFF_PIRATE_COUNT   LSTR("\xCA\xEE\xEB\xE8\xF7\xE5\xF1\xF2\xE2\xEE \xEF\xE8\xF0\xE0\xF2\xEE\xE2", "Pirate Count")
-#define S_DIFF_PIRATE_ARRIVAL LSTR("\xC7\xE0\xF1\xE0\xE4\xE0 \xEF\xE8\xF0\xE0\xF2\xEE\xE2 \xE2 \xED\xEE\xE2\xEE\xE9 \xF1\xE8\xF1\xF2\xE5\xEC\xE5 (\xED\xF3\xE6\xE5\xED \xF0\xE5\xF1\xF2\xE0\xF0\xF2)", "Pirate Ambush in New System (restart required)")
+#define S_DIFF_PIRATE_ARRIVAL LSTR("\xC7\xE0\xF1\xE0\xE4\xE0 \xEF\xE8\xF0\xE0\xF2\xEE\xE2 \xE2 \xED\xEE\xE2\xEE\xE9 \xF1\xE8\xF1\xF2\xE5\xEC\xE5", "Pirate Ambush in New System")
 #define S_TOGGLE_OFF          LSTR("\xC2\xFB\xEA\xEB", "Off")
 #define S_TOGGLE_ON           LSTR("\xC2\xEA\xEB", "On")
 #define S_DIFF_RES_DROP       LSTR("\xC2\xFB\xEF\xE0\xE4\xE5\xED\xE8\xE5 \xF0\xE5\xF1\xF3\xF0\xF1\xEE\xE2", "Resource Drops")
@@ -1209,7 +1209,7 @@ static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, voi
         DIFFICULTY_MISSION_MIN_PCT, DIFFICULTY_MISSION_MAX_PCT, DIFFICULTY_MISSION_STEP_PCT, 4, 2
     };
     const SliderSpec pirate_arrival_spec = {
-        516, 536, 508, 544, 538,
+        488, 508, 484, 544, 488,
         0, 100, 100, 36, 30, NULL, S_TOGGLE_OFF, S_TOGGLE_ON
     };
     const SliderSpec *const row_specs[8] = {
