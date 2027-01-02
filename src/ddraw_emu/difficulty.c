@@ -384,19 +384,19 @@ static BYTE *read_scenario_field(const BYTE **cursor, const BYTE *end,
     return digit;
 }
 
-static BOOL set_hunters_appear_event(void *resource, BOOL enabled)
+static void set_hunters_appear_event(void *resource, BOOL enabled)
 {
     if (!resource)
-        return TRUE;
+        return;
 
     const BYTE *data = (const BYTE *)resource;
     size_t data_len = readable_range_size(resource, 2048u);
     if (!data_len)
-        return TRUE;
+        return;
     static const char marker[] = "(EVENT_HUNTERS_APPEAR)";
     const BYTE *event = find_bytes_bounded(data, data_len, marker, sizeof(marker) - 1u);
     if (!event)
-        return TRUE;
+        return;
 
     const BYTE *end = data + data_len;
     const BYTE *cursor = event;
@@ -407,16 +407,16 @@ static BOOL set_hunters_appear_event(void *resource, BOOL enabled)
         (*permission_value != '0' && *permission_value != '1') ||
         *delay_value != '5' ||
         (*object_count_value != '0' && *object_count_value != '3'))
-        return FALSE;
+        return;
     BYTE permission = enabled ? '1' : '0';
     BYTE object_count = enabled ? '3' : '0';
     if (*permission_value == permission && *object_count_value == object_count)
-        return TRUE;
+        return;
 
     DWORD old_protect = 0;
     if (!VirtualProtect(permission_value, sizeof(*permission_value),
                         PAGE_READWRITE, &old_protect))
-        return FALSE;
+        return;
     *permission_value = permission;
     DWORD ignored_protect = 0;
     VirtualProtect(permission_value, sizeof(*permission_value),
@@ -424,11 +424,10 @@ static BOOL set_hunters_appear_event(void *resource, BOOL enabled)
 
     if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
                         PAGE_READWRITE, &old_protect))
-        return FALSE;
+        return;
     *object_count_value = object_count;
     VirtualProtect(object_count_value, sizeof(*object_count_value),
                    old_protect, &ignored_protect);
-    return TRUE;
 }
 
 static void * __stdcall hook_rs_load(void *lib, int index)
