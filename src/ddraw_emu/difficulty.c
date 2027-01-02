@@ -137,6 +137,9 @@ static int g_walk3d_robot_drop_qty[WALK3D_MAX_ROBOTS];
 static int g_walk3d_pickup_qty[WALK3D_MAX_OBJS];
 static int g_walk3d_pending_drop_qty = 0;
 static int g_walk3d_last_fuel_amt    = 0;
+static int g_walk3d_fuel_raw_amt     = 0;
+static int g_walk3d_fuel_scaled_amt  = 0;
+static BOOL g_walk3d_fuel_amount_valid = FALSE;
 
 static void init_ini_path(void)
 {
@@ -215,7 +218,8 @@ static int predict_scaled_qty(int raw_qty, int pct)
 {
     if (raw_qty <= 0 || pct == DIFFICULTY_DROP_DEFAULT_PCT)
         return raw_qty;
-    return (raw_qty * pct + 50) / 100;
+    int scaled = (raw_qty * pct + 50) / 100;
+    return scaled > 0 ? scaled : 1;
 }
 
 static BOOL verify_code_bytes(const void *addr, const BYTE *expected, size_t len)
@@ -242,8 +246,16 @@ static void __cdecl walk3d_update_fuel_display_amount_c(void)
     if (g_walk3d_drop_base == 0)
         return;
 
-    int raw_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
-    g_walk3d_last_fuel_amt = predict_scaled_qty(raw_amt, g_cfg.resource_drop);
+    volatile int *fuel_amt = (volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+    int current_amt = *fuel_amt;
+    if (!g_walk3d_fuel_amount_valid || current_amt != g_walk3d_fuel_scaled_amt) {
+        g_walk3d_fuel_raw_amt = current_amt;
+        g_walk3d_fuel_amount_valid = TRUE;
+    }
+
+    g_walk3d_fuel_scaled_amt = predict_scaled_qty(g_walk3d_fuel_raw_amt, g_cfg.resource_drop);
+    *fuel_amt = g_walk3d_fuel_scaled_amt;
+    g_walk3d_last_fuel_amt = g_walk3d_fuel_scaled_amt;
 }
 
 /* ==================== Космос (PARKAN.EXE) ==================== */
@@ -1038,7 +1050,8 @@ static void __cdecl walk3d_pickup_transfer_c(int item_id, uintptr_t edi_obj_plus
     FnWalkInvOp add_plr = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_ADD_PLR_INV);
 
     if (item_id == 8) {
-        int vanilla_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+        walk3d_update_fuel_display_amount_c();
+        int vanilla_amt = g_walk3d_fuel_raw_amt;
         int add_amt = predict_scaled_qty(vanilla_amt, g_cfg.resource_drop);
         g_walk3d_last_fuel_amt = add_amt;
 
@@ -1161,6 +1174,9 @@ static void install_walk3d_drop_hooks(void)
     memset(g_walk3d_pickup_qty, 0, sizeof(g_walk3d_pickup_qty));
     g_walk3d_pending_drop_qty = 0;
     g_walk3d_last_fuel_amt    = 0;
+    g_walk3d_fuel_raw_amt     = 0;
+    g_walk3d_fuel_scaled_amt  = 0;
+    g_walk3d_fuel_amount_valid = FALSE;
     g_walk3d_drop_base        = base;
 
     BYTE patch_ammo[20];
@@ -1507,6 +1523,9 @@ void difficulty_set(const DifficultyConfig *cfg)
 
     g_cfg = next;
     save_config_to_ini(&g_cfg);
+
+    if (g_walk3d_fuel_amount_valid)
+        walk3d_update_fuel_display_amount_c();
 
     if (mission_changed)
         refresh_active_mission_reward();
