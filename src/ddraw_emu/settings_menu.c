@@ -949,8 +949,12 @@ static void draw_slider_row(const NgiApi *ngi, void *svrt, int row_1based, int p
                               x0 + 3, y0 + 3, x0 + 10, y0 + 8);
 
         const char *label = pct ? spec->on_text : spec->off_text;
+        int label_len = (int)strlen(label);
+        int label_width = measure_ngi_text(ngi,
+                                           is_hovered ? G_FONT_HI : G_FONT_NORM,
+                                           label, label_len);
         ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
-                        label, (int)strlen(label), x0 + 20,
+                        label, label_len, x0 - label_width - 8,
                         116 + (row_1based - 1) * 17);
         return;
     }
@@ -1209,7 +1213,7 @@ static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, voi
         DIFFICULTY_MISSION_MIN_PCT, DIFFICULTY_MISSION_MAX_PCT, DIFFICULTY_MISSION_STEP_PCT, 4, 2
     };
     const SliderSpec pirate_arrival_spec = {
-        488, 508, 484, 544, 488,
+        494, 514, 484, 544, 488,
         0, 100, 100, 36, 30, NULL, S_TOGGLE_OFF, S_TOGGLE_ON
     };
     const SliderSpec *const row_specs[8] = {
