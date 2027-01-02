@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <tlhelp32.h>
 #include "difficulty.h"
 #include "game_ver.h"
 
@@ -117,7 +118,6 @@ static BOOL g_parkan_drop_hooked    = FALSE;
 static BOOL g_walk3d_drop_hooked    = FALSE;
 static BOOL g_parkan_mission_hooked = FALSE;
 static BOOL g_parkan_pirate_hooked  = FALSE;
-static BOOL g_pirate_arrival_hooked = FALSE;
 static char g_ini_path[MAX_PATH] = "setting.ini";
 
 static FnRsLoad g_rs_load_orig = NULL;
@@ -248,13 +248,12 @@ static BOOL write_code_bytes(void *addr, const void *data, size_t len)
     return TRUE;
 }
 
-static void **find_ngi_import_slot(const char *function_name)
+static void **find_ngi_import_slot(HMODULE module, const char *function_name)
 {
-    HMODULE exe = GetModuleHandleA(NULL);
-    if (!exe)
+    if (!module)
         return NULL;
 
-    const BYTE *base = (const BYTE *)exe;
+    const BYTE *base = (const BYTE *)module;
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE)
         return NULL;
@@ -442,21 +441,32 @@ static void * __stdcall hook_rs_load(void *lib, int index)
 
 static void install_pirate_arrival_hooks(void)
 {
-    if (g_pirate_arrival_hooked)
-        return;
-
-    void **load_slot = find_ngi_import_slot("rsLoad");
-    if (!load_slot || *load_slot == (void *)hook_rs_load) {
-        OutputDebugStringA("Parkan: pirate arrival toggle could not resolve NGI32 resource imports.\n");
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        OutputDebugStringA("Parkan: could not enumerate modules for pirate arrival hook.\n");
         return;
     }
 
-    if (!replace_import_slot(load_slot, (void *)hook_rs_load,
-                             (void **)&g_rs_load_orig)) {
-        OutputDebugStringA("Parkan: pirate arrival toggle could not install the NGI32 resource hook.\n");
-        return;
+    MODULEENTRY32A module = {0};
+    module.dwSize = sizeof(module);
+    BOOL found = FALSE;
+    if (Module32FirstA(snapshot, &module)) {
+        do {
+            void **slot = find_ngi_import_slot(module.hModule, "rsLoad");
+            if (!slot || *slot == (void *)hook_rs_load)
+                continue;
+
+            void *original = NULL;
+            if (replace_import_slot(slot, (void *)hook_rs_load, &original)) {
+                if (!g_rs_load_orig)
+                    g_rs_load_orig = (FnRsLoad)original;
+                found = TRUE;
+            }
+        } while (Module32NextA(snapshot, &module));
     }
-    g_pirate_arrival_hooked = TRUE;
+    CloseHandle(snapshot);
+    if (!found && !g_rs_load_orig)
+        OutputDebugStringA("Parkan: no NGI32 rsLoad imports found for pirate arrival hook.\n");
 }
 
 static void __cdecl walk3d_update_fuel_display_amount_c(void)
@@ -478,6 +488,8 @@ static void __cdecl walk3d_update_fuel_display_amount_c(void)
 
 void difficulty_walk3d_on_level_init(void)
 {
+    install_pirate_arrival_hooks();
+
     if (g_walk3d_drop_base == 0)
         install_walk3d_drop_hooks();
     if (g_walk3d_drop_base == 0)
