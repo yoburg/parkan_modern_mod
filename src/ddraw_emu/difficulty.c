@@ -1627,8 +1627,12 @@ static int scale_pirate_count(int raw_count, int pct)
 
 static int __cdecl hook_space_spawn_fleet(int planet_ent, int count, int role)
 {
-    if (role == 2 && count > 0)
-        count = scale_pirate_count(count, g_cfg.pirate_count);
+    if (role == 2) {
+        if (!g_cfg.pirate_arrival_enabled)
+            count = 0;
+        else if (count > 0)
+            count = scale_pirate_count(count, g_cfg.pirate_count);
+    }
     return g_spawn_fleet_orig(planet_ent, count, role);
 }
 
