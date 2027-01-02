@@ -20,6 +20,7 @@
 #include "walk3d_16x9_art.h"
 #include "walk3d_21x9_art.h"
 #include "walk3d_hires.h"
+#include "difficulty.h"
 #include "walk3d_door_fix.h"
 #include "gameplay_fixes.h"
 #include "cockpit_16x9.h"
@@ -2252,6 +2253,8 @@ static void __cdecl hook_walk3d_level_init(void)
 {
     if (real_level_init)
         real_level_init();
+
+    difficulty_walk3d_on_level_init();
 
     g_gate0_active   = FALSE;
     g_gate0_skipped  = FALSE;

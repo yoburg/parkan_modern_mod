@@ -38,6 +38,7 @@ void difficulty_init(void);
 void difficulty_get(DifficultyConfig *out);
 void difficulty_set(const DifficultyConfig *cfg);
 void difficulty_shutdown(void);
+void difficulty_walk3d_on_level_init(void);
 
 void WINAPI ParkanDifficultyGetConfig(int *space_in, int *space_out, int *walk_in, int *walk_out);
 void WINAPI ParkanDifficultySetConfig(int space_in, int space_out, int walk_in, int walk_out);
