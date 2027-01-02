@@ -447,10 +447,10 @@ static void install_pirate_arrival_hooks(void)
         return;
     }
 
-    MODULEENTRY32A module = {0};
+    MODULEENTRY32 module = {0};
     module.dwSize = sizeof(module);
     BOOL found = FALSE;
-    if (Module32FirstA(snapshot, &module)) {
+    if (Module32First(snapshot, &module)) {
         do {
             void **slot = find_ngi_import_slot(module.hModule, "rsLoad");
             if (!slot || *slot == (void *)hook_rs_load)
@@ -462,7 +462,7 @@ static void install_pirate_arrival_hooks(void)
                     g_rs_load_orig = (FnRsLoad)original;
                 found = TRUE;
             }
-        } while (Module32NextA(snapshot, &module));
+        } while (Module32Next(snapshot, &module));
     }
     CloseHandle(snapshot);
     if (!found && !g_rs_load_orig)
