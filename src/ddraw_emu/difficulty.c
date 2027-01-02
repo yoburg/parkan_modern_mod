@@ -85,6 +85,8 @@
 #define PARKAN_ADDR_M_FMT_C4       PV(0x0041D119u)
 #define PARKAN_ADDR_M_FMT_C5       PV(0x0041D231u)
 #define PARKAN_ADDR_M_FMT_C6       PV(0x0041D3EAu)
+#define PARKAN_ADDR_SCENARIO_PARSE PV(0x00402400u)
+#define PARKAN_CALL_SCENARIO_PARSE PV(0x00422417u)
 
 typedef int (__cdecl *FnSpacePlayerDamage)(int dmg);
 typedef int (__cdecl *FnSpaceEntityDamage)(int target_idx, int dmg);
@@ -93,6 +95,7 @@ typedef int (__cdecl *FnCRand)(void);
 typedef int (__cdecl *FnWalkInvOp)(int item_id, int faction);
 typedef int (__cdecl *FnWalkSpawnItem)(uint32_t x, uint32_t y, uint32_t z, int item_id, int sector);
 typedef void *(__stdcall *FnRsLoad)(void *lib, int index);
+typedef void (__cdecl *FnScenarioParse)(void *resource, int type, DWORD flags);
 
 static DifficultyConfig g_cfg = {
     DIFFICULTY_DEFAULT_PCT,
@@ -117,6 +120,7 @@ static BOOL g_parkan_drop_hooked    = FALSE;
 static BOOL g_walk3d_drop_hooked    = FALSE;
 static BOOL g_parkan_mission_hooked = FALSE;
 static BOOL g_parkan_pirate_hooked  = FALSE;
+static BOOL g_pirate_scenario_parse_hooked = FALSE;
 static char g_ini_path[MAX_PATH] = "setting.ini";
 
 static FnRsLoad g_rs_load_orig = NULL;
@@ -440,19 +444,44 @@ static void * __stdcall hook_rs_load(void *lib, int index)
     return resource;
 }
 
+static void __cdecl hook_scenario_parse(void *resource, int type, DWORD flags)
+{
+    if (type == 0x100)
+        set_hunters_appear_event(resource, g_cfg.pirate_arrival_enabled);
+    ((FnScenarioParse)PARKAN_ADDR_SCENARIO_PARSE)(resource, type, flags);
+}
+
+static void install_pirate_scenario_parse_hook(void)
+{
+    if (g_pirate_scenario_parse_hooked)
+        return;
+
+    BYTE *call = (BYTE *)(uintptr_t)PARKAN_CALL_SCENARIO_PARSE;
+    if (game_verify_e8_call(call, (uintptr_t)hook_scenario_parse)) {
+        g_pirate_scenario_parse_hooked = TRUE;
+        return;
+    }
+    if (!game_verify_e8_call(call, (uintptr_t)PARKAN_ADDR_SCENARIO_PARSE))
+        return;
+
+    BYTE patch[5] = { 0xE8 };
+    int32_t rel = (int32_t)((uintptr_t)hook_scenario_parse - ((uintptr_t)call + sizeof(patch)));
+    memcpy(patch + 1, &rel, sizeof(rel));
+    g_pirate_scenario_parse_hooked = write_code_bytes(call, patch, sizeof(patch));
+}
+
 static void install_pirate_arrival_hooks(void)
 {
-    if (g_rs_load_orig)
-        return;
+    if (!g_rs_load_orig) {
+        void **slot = find_ngi_import_slot(GetModuleHandleA(NULL), "rsLoad");
+        if (slot && *slot != (void *)hook_rs_load) {
+            void *original = NULL;
+            if (replace_import_slot(slot, (void *)hook_rs_load, &original))
+                g_rs_load_orig = (FnRsLoad)original;
+        }
+    }
 
-    void **slot = find_ngi_import_slot(GetModuleHandleA(NULL), "rsLoad");
-    if (!slot || *slot == (void *)hook_rs_load)
-        return;
-
-    void *original = NULL;
-    if (!replace_import_slot(slot, (void *)hook_rs_load, &original))
-        return;
-    g_rs_load_orig = (FnRsLoad)original;
+    install_pirate_scenario_parse_hook();
 }
 
 static void __cdecl walk3d_update_fuel_display_amount_c(void)
