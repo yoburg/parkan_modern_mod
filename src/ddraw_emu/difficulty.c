@@ -444,12 +444,6 @@ static BOOL disable_hunters_appear_event(void *resource)
                              resource, (unsigned)data_len);
         return TRUE;
     }
-    const BYTE *after_event = event + sizeof(marker) - 1u;
-    size_t remaining = data_len - (size_t)(after_event - data);
-    if (find_bytes_bounded(after_event, remaining, marker, sizeof(marker) - 1u)) {
-        pirate_arrival_trace("duplicate hunter event marker in resource=%p", resource);
-        return FALSE;
-    }
 
     const BYTE *end = data + data_len;
     const BYTE *cursor = event;
