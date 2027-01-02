@@ -92,6 +92,9 @@ typedef int (__cdecl *FnSpaceSpawnFleet)(int planet_ent, int count, int role);
 typedef int (__cdecl *FnCRand)(void);
 typedef int (__cdecl *FnWalkInvOp)(int item_id, int faction);
 typedef int (__cdecl *FnWalkSpawnItem)(uint32_t x, uint32_t y, uint32_t z, int item_id, int sector);
+typedef void *(__stdcall *FnRsOpenLib)(const char *path, int flags);
+typedef void *(__stdcall *FnRsLoad)(void *lib, int index);
+typedef void (__stdcall *FnRsCloseLib)(void *lib);
 
 static DifficultyConfig g_cfg = {
     DIFFICULTY_DEFAULT_PCT,
@@ -99,6 +102,7 @@ static DifficultyConfig g_cfg = {
     DIFFICULTY_DEFAULT_PCT,
     DIFFICULTY_DEFAULT_PCT,
     DIFFICULTY_PIRATE_DEFAULT_PCT,
+    DIFFICULTY_PIRATE_ARRIVAL_DEFAULT,
     DIFFICULTY_DROP_DEFAULT_PCT,
     DIFFICULTY_MISSION_DEFAULT_PCT
 };
@@ -115,7 +119,18 @@ static BOOL g_parkan_drop_hooked    = FALSE;
 static BOOL g_walk3d_drop_hooked    = FALSE;
 static BOOL g_parkan_mission_hooked = FALSE;
 static BOOL g_parkan_pirate_hooked  = FALSE;
+static BOOL g_pirate_arrival_hooked = FALSE;
 static char g_ini_path[MAX_PATH] = "setting.ini";
+
+typedef struct {
+    void *handle;
+} PirateScenarioLib;
+
+#define PIRATE_SCENARIO_LIB_MAX 8
+static PirateScenarioLib g_pirate_scenario_libs[PIRATE_SCENARIO_LIB_MAX];
+static FnRsOpenLib g_rs_open_lib_orig = NULL;
+static FnRsLoad g_rs_load_orig = NULL;
+static FnRsCloseLib g_rs_close_lib_orig = NULL;
 
 static BOOL        g_mission_valid       = FALSE;
 static int         g_mission_base_reward = 0;
@@ -241,6 +256,314 @@ static BOOL write_code_bytes(void *addr, const void *data, size_t len)
     VirtualProtect(addr, len, old_prot, &old_prot);
     FlushInstructionCache(GetCurrentProcess(), addr, len);
     return TRUE;
+}
+
+static void **find_ngi_import_slot(const char *function_name)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (!exe)
+        return NULL;
+
+    const BYTE *base = (const BYTE *)exe;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return NULL;
+
+    const IMAGE_NT_HEADERS32 *nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+        return NULL;
+
+    DWORD import_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!import_rva)
+        return NULL;
+
+    const IMAGE_IMPORT_DESCRIPTOR *desc =
+        (const IMAGE_IMPORT_DESCRIPTOR *)(base + import_rva);
+    HMODULE ngi = GetModuleHandleA("NGI32.DLL");
+    if (!ngi)
+        ngi = GetModuleHandleA("ngi32.dll");
+    void *export_address = ngi ? (void *)GetProcAddress(ngi, function_name) : NULL;
+    for (; desc->Name; ++desc) {
+        const char *dll_name = (const char *)(base + desc->Name);
+        if (_stricmp(dll_name, "NGI32.DLL") != 0)
+            continue;
+
+        IMAGE_THUNK_DATA32 *iat = (IMAGE_THUNK_DATA32 *)(base + desc->FirstThunk);
+        if (!desc->OriginalFirstThunk) {
+            if (!export_address)
+                continue;
+            for (size_t i = 0; iat[i].u1.Function; ++i) {
+                if ((void *)(uintptr_t)iat[i].u1.Function == export_address)
+                    return (void **)&iat[i].u1.Function;
+            }
+            continue;
+        }
+
+        const IMAGE_THUNK_DATA32 *names =
+            (const IMAGE_THUNK_DATA32 *)(base + desc->OriginalFirstThunk);
+        for (size_t i = 0; names[i].u1.AddressOfData; ++i) {
+            if (IMAGE_SNAP_BY_ORDINAL32(names[i].u1.Ordinal))
+                continue;
+            const IMAGE_IMPORT_BY_NAME *import_name =
+                (const IMAGE_IMPORT_BY_NAME *)(base + names[i].u1.AddressOfData);
+            if (strcmp((const char *)import_name->Name, function_name) == 0)
+                return (void **)&iat[i].u1.Function;
+        }
+    }
+    return NULL;
+}
+
+static BOOL replace_import_slot(void **slot, void *replacement, void **original)
+{
+    if (!slot || !*slot || !replacement || !original)
+        return FALSE;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old_protect))
+        return FALSE;
+    *original = *slot;
+    *slot = replacement;
+    VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(*slot));
+    return TRUE;
+}
+
+static void restore_import_slot(void **slot, void *hook, void *original)
+{
+    if (!slot || !hook || !original || *slot != hook)
+        return;
+    DWORD old_protect = 0;
+    if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old_protect)) {
+        *slot = original;
+        VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
+        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(*slot));
+    }
+}
+
+static size_t readable_range_size(const void *ptr, size_t limit)
+{
+    uintptr_t cursor = (uintptr_t)ptr;
+    size_t total = 0;
+    while (total < limit) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void *)cursor, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            break;
+        DWORD protection = mbi.Protect & 0xFFu;
+        if (protection == PAGE_EXECUTE)
+            break;
+        uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (region_end <= cursor)
+            break;
+        size_t available = (size_t)(region_end - cursor);
+        if (available > limit - total)
+            available = limit - total;
+        total += available;
+        cursor += available;
+    }
+    return total;
+}
+
+static const BYTE *find_bytes_bounded(const BYTE *data, size_t data_len,
+                                      const char *needle, size_t needle_len)
+{
+    if (!data || !needle || needle_len == 0 || data_len < needle_len)
+        return NULL;
+    for (size_t i = 0; i <= data_len - needle_len; ++i) {
+        if (memcmp(data + i, needle, needle_len) == 0)
+            return data + i;
+    }
+    return NULL;
+}
+
+static BOOL read_scenario_field(const BYTE **cursor, const BYTE *end,
+                                const char *field_name, BYTE **value,
+                                unsigned int *number)
+{
+    const BYTE *newline = (const BYTE *)memchr(*cursor, '\n', (size_t)(end - *cursor));
+    if (!newline || ++newline >= end)
+        return FALSE;
+
+    while (newline < end && (*newline == ' ' || *newline == '\t'))
+        ++newline;
+    if (newline >= end || *newline < '0' || *newline > '9')
+        return FALSE;
+
+    BYTE *digit = (BYTE *)newline;
+    unsigned int parsed = 0;
+    while (newline < end && *newline >= '0' && *newline <= '9') {
+        parsed = parsed * 10u + (unsigned int)(*newline - '0');
+        ++newline;
+    }
+    if (newline - (const BYTE *)digit != 1)
+        return FALSE;
+    while (newline < end && (*newline == ' ' || *newline == '\t'))
+        ++newline;
+
+    size_t name_len = strlen(field_name);
+    if ((size_t)(end - newline) < name_len ||
+        memcmp(newline, field_name, name_len) != 0)
+        return FALSE;
+    newline += name_len;
+    if (newline < end && *newline != '\r' && *newline != '\n' &&
+        *newline != ' ' && *newline != '\t')
+        return FALSE;
+
+    *cursor = newline;
+    *value = digit;
+    *number = parsed;
+    return TRUE;
+}
+
+static BOOL disable_hunters_appear_event(void *resource)
+{
+    if (!resource)
+        return FALSE;
+
+    const BYTE *data = (const BYTE *)resource;
+    size_t data_len = readable_range_size(resource, 8192u);
+    static const char marker[] = "(EVENT_HUNTERS_APPEAR)";
+    const BYTE *event = find_bytes_bounded(data, data_len, marker, sizeof(marker) - 1u);
+    if (!event)
+        return FALSE;
+    const BYTE *after_event = event + sizeof(marker) - 1u;
+    size_t remaining = data_len - (size_t)(after_event - data);
+    if (find_bytes_bounded(after_event, remaining, marker, sizeof(marker) - 1u))
+        return FALSE;
+
+    const BYTE *end = data + data_len;
+    const BYTE *cursor = event;
+    BYTE *permission_value = NULL;
+    BYTE *delay_value = NULL;
+    BYTE *object_count_value = NULL;
+    unsigned int permission = 0;
+    unsigned int delay = 0;
+    unsigned int object_count = 0;
+    if (!read_scenario_field(&cursor, end, "Permission",
+                             &permission_value, &permission) ||
+        !read_scenario_field(&cursor, end, "Delay time (sec)",
+                         &delay_value, &delay) ||
+        !read_scenario_field(&cursor, end, "Objects num for create",
+                             &object_count_value, &object_count))
+        return FALSE;
+    if (permission > 1u || delay != 5u ||
+        (object_count != 0u && object_count != 3u))
+        return FALSE;
+    if (permission == 0u && object_count == 0u)
+        return TRUE;
+
+    /* A zero object count makes the trailing records inert without changing resource size. */
+    DWORD old_protect = 0;
+    if (!VirtualProtect(permission_value, sizeof(*permission_value),
+                        PAGE_READWRITE, &old_protect))
+        return FALSE;
+    *permission_value = '0';
+    DWORD ignored_protect = 0;
+    VirtualProtect(permission_value, sizeof(*permission_value),
+                   old_protect, &ignored_protect);
+
+    if (object_count != 0u) {
+        if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
+                            PAGE_READWRITE, &old_protect))
+            return FALSE;
+        *object_count_value = '0';
+        VirtualProtect(object_count_value, sizeof(*object_count_value),
+                       old_protect, &ignored_protect);
+    }
+    return TRUE;
+}
+
+static BOOL is_pirate_scenario_lib(void *lib)
+{
+    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
+        if (g_pirate_scenario_libs[i].handle == lib)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void * __stdcall hook_rs_open_lib(const char *path, int flags)
+{
+    void *lib = g_rs_open_lib_orig(path, flags);
+    if (!lib || !path)
+        return lib;
+
+    const char *base_name = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '\\' || *p == '/')
+            base_name = p + 1;
+    }
+    if (_stricmp(base_name, "SPSCENAR.LIB") != 0 &&
+        _stricmp(base_name, "SPSCENAR") != 0)
+        return lib;
+
+    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
+        if (!g_pirate_scenario_libs[i].handle ||
+            g_pirate_scenario_libs[i].handle == lib) {
+            g_pirate_scenario_libs[i].handle = lib;
+            break;
+        }
+    }
+    return lib;
+}
+
+static void * __stdcall hook_rs_load(void *lib, int index)
+{
+    void *resource = g_rs_load_orig(lib, index);
+    if (!g_cfg.pirate_arrival_enabled && is_pirate_scenario_lib(lib) &&
+        (index == 0 || index == 5) &&
+        !disable_hunters_appear_event(resource))
+        OutputDebugStringA("Parkan: pirate arrival event was not found in SPSCENAR scenario resource.\n");
+    return resource;
+}
+
+static void __stdcall hook_rs_close_lib(void *lib)
+{
+    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
+        if (g_pirate_scenario_libs[i].handle == lib)
+            g_pirate_scenario_libs[i].handle = NULL;
+    }
+    g_rs_close_lib_orig(lib);
+}
+
+static void install_pirate_arrival_hooks(void)
+{
+    if (g_pirate_arrival_hooked)
+        return;
+
+    void **open_slot = find_ngi_import_slot("rsOpenLib");
+    void **load_slot = find_ngi_import_slot("rsLoad");
+    void **close_slot = find_ngi_import_slot("rsCloseLib");
+    if (!open_slot || !load_slot || !close_slot ||
+        *open_slot == (void *)hook_rs_open_lib ||
+        *load_slot == (void *)hook_rs_load ||
+        *close_slot == (void *)hook_rs_close_lib) {
+        OutputDebugStringA("Parkan: pirate arrival toggle could not resolve NGI32 resource imports.\n");
+        return;
+    }
+
+    if (!replace_import_slot(open_slot, (void *)hook_rs_open_lib,
+                             (void **)&g_rs_open_lib_orig))
+        return;
+    if (!replace_import_slot(load_slot, (void *)hook_rs_load,
+                             (void **)&g_rs_load_orig)) {
+        restore_import_slot(open_slot, (void *)hook_rs_open_lib,
+                            (void *)g_rs_open_lib_orig);
+        g_rs_open_lib_orig = NULL;
+        return;
+    }
+    if (!replace_import_slot(close_slot, (void *)hook_rs_close_lib,
+                             (void **)&g_rs_close_lib_orig)) {
+        restore_import_slot(load_slot, (void *)hook_rs_load,
+                            (void *)g_rs_load_orig);
+        restore_import_slot(open_slot, (void *)hook_rs_open_lib,
+                            (void *)g_rs_open_lib_orig);
+        g_rs_load_orig = NULL;
+        g_rs_open_lib_orig = NULL;
+        return;
+    }
+    g_pirate_arrival_hooked = TRUE;
 }
 
 static void __cdecl walk3d_update_fuel_display_amount_c(void)
@@ -1471,6 +1794,8 @@ static void save_config_to_ini(const DifficultyConfig *cfg)
     WritePrivateProfileStringA("Difficulty", "WalkOutgoing", buf, g_ini_path);
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->pirate_count);
     WritePrivateProfileStringA("Difficulty", "PirateCount", buf, g_ini_path);
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->pirate_arrival_enabled ? 1 : 0);
+    WritePrivateProfileStringA("Difficulty", "PirateArrivalAttacks", buf, g_ini_path);
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->resource_drop);
     WritePrivateProfileStringA("Difficulty", "ResourceDrop", buf, g_ini_path);
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", cfg->mission_reward);
@@ -1488,6 +1813,8 @@ void difficulty_init(void)
         g_cfg.walk_incoming  = clamp_pct((int)GetPrivateProfileIntA("Difficulty", "WalkIncoming",  DIFFICULTY_DEFAULT_PCT, g_ini_path));
         g_cfg.walk_outgoing  = clamp_pct((int)GetPrivateProfileIntA("Difficulty", "WalkOutgoing",  DIFFICULTY_DEFAULT_PCT, g_ini_path));
         g_cfg.pirate_count   = clamp_pirate_pct((int)GetPrivateProfileIntA("Difficulty", "PirateCount", DIFFICULTY_PIRATE_DEFAULT_PCT, g_ini_path));
+        g_cfg.pirate_arrival_enabled = GetPrivateProfileIntA(
+            "Difficulty", "PirateArrivalAttacks", DIFFICULTY_PIRATE_ARRIVAL_DEFAULT, g_ini_path) != 0;
         g_cfg.resource_drop  = clamp_drop_pct((int)GetPrivateProfileIntA("Difficulty", "ResourceDrop", DIFFICULTY_DROP_DEFAULT_PCT, g_ini_path));
         g_cfg.mission_reward = clamp_mission_pct((int)GetPrivateProfileIntA("Difficulty", "MissionReward", DIFFICULTY_MISSION_DEFAULT_PCT, g_ini_path));
     }
@@ -1498,6 +1825,7 @@ void difficulty_init(void)
     install_walk3d_drop_hooks();
     install_parkan_mission_hooks();
     install_parkan_pirate_hooks();
+    install_pirate_arrival_hooks();
 }
 
 void difficulty_get(DifficultyConfig *out)
@@ -1521,6 +1849,7 @@ void difficulty_set(const DifficultyConfig *cfg)
     next.walk_incoming  = clamp_pct(cfg->walk_incoming);
     next.walk_outgoing  = clamp_pct(cfg->walk_outgoing);
     next.pirate_count   = clamp_pirate_pct(cfg->pirate_count);
+    next.pirate_arrival_enabled = cfg->pirate_arrival_enabled ? 1 : 0;
     next.resource_drop  = clamp_drop_pct(cfg->resource_drop);
     next.mission_reward = clamp_mission_pct(cfg->mission_reward);
 

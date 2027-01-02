@@ -103,6 +103,9 @@ void          settings_menu_patch_font_glyph_color(void *font_ptr, BYTE ch, BYTE
 #define S_DIFF_WALK_IN   LSTR("\xCF\xEE\xEB\xF3\xF7\xE0\xE5\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Incoming Damage (On Foot)")
 #define S_DIFF_WALK_OUT  LSTR("\xCD\xE0\xED\xEE\xF1\xE8\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Outgoing Damage (On Foot)")
 #define S_DIFF_PIRATE_COUNT   LSTR("\xCA\xEE\xEB\xE8\xF7\xE5\xF1\xF2\xE2\xEE \xEF\xE8\xF0\xE0\xF2\xEE\xE2", "Pirate Count")
+#define S_DIFF_PIRATE_ARRIVAL LSTR("\xC7\xE0\xF1\xE0\xE4\xE0 \xEF\xF0\xE8 \xE2\xF5\xEE\xE4\xE5 (\xF0\xE5\xF1\xF2\xE0\xF0\xF2)", "Ambush on Entry (restart)")
+#define S_TOGGLE_OFF          LSTR("\xC2\xFB\xEA\xEB", "Off")
+#define S_TOGGLE_ON           LSTR("\xC2\xEA\xEB", "On")
 #define S_DIFF_RES_DROP       LSTR("\xC2\xFB\xEF\xE0\xE4\xE5\xED\xE8\xE5 \xF0\xE5\xF1\xF3\xF0\xF1\xEE\xE2", "Resource Drops")
 #define S_DIFF_MISSION_REWARD LSTR("\xCD\xE0\xE3\xF0\xE0\xE4\xFB \xE7\xE0 \xEC\xE8\xF1\xF1\xE8\xE8", "Mission Rewards")
 #define S_CTRL_SPACE        LSTR("\xD3\xEF\xF0\xE0\xE2\xEB\xE5\xED\xE8\xE5 \xE2 \xEA\xEE\xF1\xEC\xEE\xF1\xE5", "Space Controls")
@@ -776,6 +779,8 @@ typedef struct {
     int step_px;
     int seg_w;
     const char *unit_fmt;
+    const char *off_text;
+    const char *on_text;
 } SliderSpec;
 
 typedef void (*FnSliderCommit)(const int *vals, int count);
@@ -948,9 +953,13 @@ static void draw_slider_row(const NgiApi *ngi, void *svrt, int row_1based, int p
     int thumb_col = is_hovered ? cols->thumb_hov : cols->thumb_norm;
     ngi->vrtRectangle(svrt, thumb_col, thumb_x - 2, row_top + 1, thumb_x + 2, row_top + 13);
 
-    const char *fmt = (spec->unit_fmt && spec->unit_fmt[0]) ? spec->unit_fmt : "%3d%%";
-    char pct_text[16];
-    _snprintf_s(pct_text, sizeof(pct_text), _TRUNCATE, fmt, pct);
+    char pct_text[32];
+    if (spec->off_text && spec->on_text) {
+        lstrcpynA(pct_text, pct ? spec->on_text : spec->off_text, (int)sizeof(pct_text));
+    } else {
+        const char *fmt = (spec->unit_fmt && spec->unit_fmt[0]) ? spec->unit_fmt : "%3d%%";
+        _snprintf_s(pct_text, sizeof(pct_text), _TRUNCATE, fmt, pct);
+    }
     ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
                     pct_text, (int)strlen(pct_text),
                     spec->pct_x, 116 + (row_1based - 1) * 17);
@@ -1133,7 +1142,7 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
 
 static void commit_difficulty_vals(const int *vals, int count)
 {
-    if (count < 7)
+    if (count < 8)
         return;
     DifficultyConfig cfg;
     cfg.space_incoming = vals[0];
@@ -1141,8 +1150,9 @@ static void commit_difficulty_vals(const int *vals, int count)
     cfg.walk_incoming  = vals[2];
     cfg.walk_outgoing  = vals[3];
     cfg.pirate_count   = vals[4];
-    cfg.resource_drop  = vals[5];
-    cfg.mission_reward = vals[6];
+    cfg.pirate_arrival_enabled = vals[5] != 0;
+    cfg.resource_drop  = vals[6];
+    cfg.mission_reward = vals[7];
     difficulty_set(&cfg);
 }
 
@@ -1165,30 +1175,37 @@ static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, voi
         296, 476, 288, 484, 488,
         DIFFICULTY_MISSION_MIN_PCT, DIFFICULTY_MISSION_MAX_PCT, DIFFICULTY_MISSION_STEP_PCT, 4, 2
     };
-    static const SliderSpec *const row_specs[7] = {
-        &dmg_spec, &dmg_spec, &dmg_spec, &dmg_spec, &pirate_spec, &drop_spec, &mission_spec
+    static const SliderSpec pirate_arrival_spec = {
+        296, 476, 288, 484, 488,
+        0, 100, 100, 36, 30, NULL, S_TOGGLE_OFF, S_TOGGLE_ON
     };
-    const char *rows[7] = {
+    static const SliderSpec *const row_specs[8] = {
+        &dmg_spec, &dmg_spec, &dmg_spec, &dmg_spec, &pirate_spec,
+        &pirate_arrival_spec, &drop_spec, &mission_spec
+    };
+    const char *rows[8] = {
         S_DIFF_SPACE_IN,
         S_DIFF_SPACE_OUT,
         S_DIFF_WALK_IN,
         S_DIFF_WALK_OUT,
         S_DIFF_PIRATE_COUNT,
+        S_DIFF_PIRATE_ARRIVAL,
         S_DIFF_RES_DROP,
         S_DIFF_MISSION_REWARD
     };
     DifficultyConfig cur;
     difficulty_get(&cur);
-    int vals[7] = {
+    int vals[8] = {
         cur.space_incoming,
         cur.space_outgoing,
         cur.walk_incoming,
         cur.walk_outgoing,
         cur.pirate_count,
+        cur.pirate_arrival_enabled ? 100 : 0,
         cur.resource_drop,
         cur.mission_reward
     };
-    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, rows, 7,
+    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, rows, 8,
                        vals, row_specs, commit_difficulty_vals, pmx, pmy, panim);
 }
 

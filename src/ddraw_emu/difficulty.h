@@ -13,6 +13,7 @@
 #define DIFFICULTY_PIRATE_MAX_PCT     200
 #define DIFFICULTY_PIRATE_DEFAULT_PCT 100
 #define DIFFICULTY_PIRATE_STEP_PCT    5
+#define DIFFICULTY_PIRATE_ARRIVAL_DEFAULT 1
 
 #define DIFFICULTY_DROP_MIN_PCT     50
 #define DIFFICULTY_DROP_MAX_PCT     500
@@ -30,6 +31,7 @@ typedef struct {
     int walk_incoming;  /* Получаемый урон (пеший),  % (50..200) */
     int walk_outgoing;  /* Наносимый урон (пеший),  % (50..200) */
     int pirate_count;   /* Количество пиратов, % (50..200, шаг 5) */
+    int pirate_arrival_enabled; /* Нападения пиратов при входе в систему */
     int resource_drop;  /* Выпадение ресурсов, % (50..500, шаг 10) */
     int mission_reward; /* Награды за миссии, % (50..500, шаг 10) */
 } DifficultyConfig;
