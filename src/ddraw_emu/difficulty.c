@@ -92,9 +92,7 @@ typedef int (__cdecl *FnSpaceSpawnFleet)(int planet_ent, int count, int role);
 typedef int (__cdecl *FnCRand)(void);
 typedef int (__cdecl *FnWalkInvOp)(int item_id, int faction);
 typedef int (__cdecl *FnWalkSpawnItem)(uint32_t x, uint32_t y, uint32_t z, int item_id, int sector);
-typedef void *(__stdcall *FnRsOpenLib)(const char *path, int flags);
 typedef void *(__stdcall *FnRsLoad)(void *lib, int index);
-typedef void (__stdcall *FnRsCloseLib)(void *lib);
 
 static DifficultyConfig g_cfg = {
     DIFFICULTY_DEFAULT_PCT,
@@ -122,15 +120,7 @@ static BOOL g_parkan_pirate_hooked  = FALSE;
 static BOOL g_pirate_arrival_hooked = FALSE;
 static char g_ini_path[MAX_PATH] = "setting.ini";
 
-typedef struct {
-    void *handle;
-} PirateScenarioLib;
-
-#define PIRATE_SCENARIO_LIB_MAX 8
-static PirateScenarioLib g_pirate_scenario_libs[PIRATE_SCENARIO_LIB_MAX];
-static FnRsOpenLib g_rs_open_lib_orig = NULL;
 static FnRsLoad g_rs_load_orig = NULL;
-static FnRsCloseLib g_rs_close_lib_orig = NULL;
 
 static BOOL        g_mission_valid       = FALSE;
 static int         g_mission_base_reward = 0;
@@ -325,44 +315,23 @@ static BOOL replace_import_slot(void **slot, void *replacement, void **original)
     *original = *slot;
     *slot = replacement;
     VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(*slot));
     return TRUE;
-}
-
-static void restore_import_slot(void **slot, void *hook, void *original)
-{
-    if (!slot || !hook || !original || *slot != hook)
-        return;
-    DWORD old_protect = 0;
-    if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old_protect)) {
-        *slot = original;
-        VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
-        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(*slot));
-    }
 }
 
 static size_t readable_range_size(const void *ptr, size_t limit)
 {
-    uintptr_t cursor = (uintptr_t)ptr;
-    size_t total = 0;
-    while (total < limit) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((const void *)cursor, &mbi, sizeof(mbi)) ||
-            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-            break;
-        DWORD protection = mbi.Protect & 0xFFu;
-        if (protection == PAGE_EXECUTE)
-            break;
-        uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-        if (region_end <= cursor)
-            break;
-        size_t available = (size_t)(region_end - cursor);
-        if (available > limit - total)
-            available = limit - total;
-        total += available;
-        cursor += available;
-    }
-    return total;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!ptr || !limit || !VirtualQuery(ptr, &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        (mbi.Protect & 0xFFu) == PAGE_EXECUTE)
+        return 0;
+
+    uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    uintptr_t address = (uintptr_t)ptr;
+    if (region_end <= address)
+        return 0;
+    size_t available = (size_t)(region_end - address);
+    return available < limit ? available : limit;
 }
 
 static const BYTE *find_bytes_bounded(const BYTE *data, size_t data_len,
@@ -377,56 +346,52 @@ static const BYTE *find_bytes_bounded(const BYTE *data, size_t data_len,
     return NULL;
 }
 
-static BOOL read_scenario_field(const BYTE **cursor, const BYTE *end,
-                                const char *field_name, BYTE **value,
-                                unsigned int *number)
+static BYTE *read_scenario_field(const BYTE **cursor, const BYTE *end,
+                                 const char *field_name)
 {
     const BYTE *newline = (const BYTE *)memchr(*cursor, '\n', (size_t)(end - *cursor));
     if (!newline || ++newline >= end)
-        return FALSE;
+        return NULL;
 
     while (newline < end && (*newline == ' ' || *newline == '\t'))
         ++newline;
     if (newline >= end || *newline < '0' || *newline > '9')
-        return FALSE;
+        return NULL;
 
     BYTE *digit = (BYTE *)newline;
-    unsigned int parsed = 0;
-    while (newline < end && *newline >= '0' && *newline <= '9') {
-        parsed = parsed * 10u + (unsigned int)(*newline - '0');
+    while (newline < end && *newline >= '0' && *newline <= '9')
         ++newline;
-    }
     if (newline - (const BYTE *)digit != 1)
-        return FALSE;
+        return NULL;
     while (newline < end && (*newline == ' ' || *newline == '\t'))
         ++newline;
 
     size_t name_len = strlen(field_name);
     if ((size_t)(end - newline) < name_len ||
         memcmp(newline, field_name, name_len) != 0)
-        return FALSE;
+        return NULL;
     newline += name_len;
     if (newline < end && *newline != '\r' && *newline != '\n' &&
         *newline != ' ' && *newline != '\t')
-        return FALSE;
+        return NULL;
 
     *cursor = newline;
-    *value = digit;
-    *number = parsed;
-    return TRUE;
+    return digit;
 }
 
 static BOOL disable_hunters_appear_event(void *resource)
 {
     if (!resource)
-        return FALSE;
+        return TRUE;
 
     const BYTE *data = (const BYTE *)resource;
-    size_t data_len = readable_range_size(resource, 8192u);
+    size_t data_len = readable_range_size(resource, 2048u);
+    if (!data_len)
+        return TRUE;
     static const char marker[] = "(EVENT_HUNTERS_APPEAR)";
     const BYTE *event = find_bytes_bounded(data, data_len, marker, sizeof(marker) - 1u);
     if (!event)
-        return FALSE;
+        return TRUE;
     const BYTE *after_event = event + sizeof(marker) - 1u;
     size_t remaining = data_len - (size_t)(after_event - data);
     if (find_bytes_bounded(after_event, remaining, marker, sizeof(marker) - 1u))
@@ -434,23 +399,15 @@ static BOOL disable_hunters_appear_event(void *resource)
 
     const BYTE *end = data + data_len;
     const BYTE *cursor = event;
-    BYTE *permission_value = NULL;
-    BYTE *delay_value = NULL;
-    BYTE *object_count_value = NULL;
-    unsigned int permission = 0;
-    unsigned int delay = 0;
-    unsigned int object_count = 0;
-    if (!read_scenario_field(&cursor, end, "Permission",
-                             &permission_value, &permission) ||
-        !read_scenario_field(&cursor, end, "Delay time (sec)",
-                         &delay_value, &delay) ||
-        !read_scenario_field(&cursor, end, "Objects num for create",
-                             &object_count_value, &object_count))
+    BYTE *permission_value = read_scenario_field(&cursor, end, "Permission");
+    BYTE *delay_value = read_scenario_field(&cursor, end, "Delay time (sec)");
+    BYTE *object_count_value = read_scenario_field(&cursor, end, "Objects num for create");
+    if (!permission_value || !delay_value || !object_count_value ||
+        (*permission_value != '0' && *permission_value != '1') ||
+        *delay_value != '5' ||
+        (*object_count_value != '0' && *object_count_value != '3'))
         return FALSE;
-    if (permission > 1u || delay != 5u ||
-        (object_count != 0u && object_count != 3u))
-        return FALSE;
-    if (permission == 0u && object_count == 0u)
+    if (*permission_value == '0' && *object_count_value == '0')
         return TRUE;
 
     /* A zero object count makes the trailing records inert without changing resource size. */
@@ -463,7 +420,7 @@ static BOOL disable_hunters_appear_event(void *resource)
     VirtualProtect(permission_value, sizeof(*permission_value),
                    old_protect, &ignored_protect);
 
-    if (object_count != 0u) {
+    if (*object_count_value != '0') {
         if (!VirtualProtect(object_count_value, sizeof(*object_count_value),
                             PAGE_READWRITE, &old_protect))
             return FALSE;
@@ -474,57 +431,13 @@ static BOOL disable_hunters_appear_event(void *resource)
     return TRUE;
 }
 
-static BOOL is_pirate_scenario_lib(void *lib)
-{
-    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
-        if (g_pirate_scenario_libs[i].handle == lib)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-static void * __stdcall hook_rs_open_lib(const char *path, int flags)
-{
-    void *lib = g_rs_open_lib_orig(path, flags);
-    if (!lib || !path)
-        return lib;
-
-    const char *base_name = path;
-    for (const char *p = path; *p; ++p) {
-        if (*p == '\\' || *p == '/')
-            base_name = p + 1;
-    }
-    if (_stricmp(base_name, "SPSCENAR.LIB") != 0 &&
-        _stricmp(base_name, "SPSCENAR") != 0)
-        return lib;
-
-    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
-        if (!g_pirate_scenario_libs[i].handle ||
-            g_pirate_scenario_libs[i].handle == lib) {
-            g_pirate_scenario_libs[i].handle = lib;
-            break;
-        }
-    }
-    return lib;
-}
-
 static void * __stdcall hook_rs_load(void *lib, int index)
 {
     void *resource = g_rs_load_orig(lib, index);
-    if (!g_cfg.pirate_arrival_enabled && is_pirate_scenario_lib(lib) &&
-        (index == 0 || index == 5) &&
+    if (!g_cfg.pirate_arrival_enabled && (index == 0 || index == 5) &&
         !disable_hunters_appear_event(resource))
-        OutputDebugStringA("Parkan: pirate arrival event was not found in SPSCENAR scenario resource.\n");
+        OutputDebugStringA("Parkan: found an invalid pirate arrival scenario resource.\n");
     return resource;
-}
-
-static void __stdcall hook_rs_close_lib(void *lib)
-{
-    for (int i = 0; i < PIRATE_SCENARIO_LIB_MAX; ++i) {
-        if (g_pirate_scenario_libs[i].handle == lib)
-            g_pirate_scenario_libs[i].handle = NULL;
-    }
-    g_rs_close_lib_orig(lib);
 }
 
 static void install_pirate_arrival_hooks(void)
@@ -532,35 +445,15 @@ static void install_pirate_arrival_hooks(void)
     if (g_pirate_arrival_hooked)
         return;
 
-    void **open_slot = find_ngi_import_slot("rsOpenLib");
     void **load_slot = find_ngi_import_slot("rsLoad");
-    void **close_slot = find_ngi_import_slot("rsCloseLib");
-    if (!open_slot || !load_slot || !close_slot ||
-        *open_slot == (void *)hook_rs_open_lib ||
-        *load_slot == (void *)hook_rs_load ||
-        *close_slot == (void *)hook_rs_close_lib) {
+    if (!load_slot || *load_slot == (void *)hook_rs_load) {
         OutputDebugStringA("Parkan: pirate arrival toggle could not resolve NGI32 resource imports.\n");
         return;
     }
 
-    if (!replace_import_slot(open_slot, (void *)hook_rs_open_lib,
-                             (void **)&g_rs_open_lib_orig))
-        return;
     if (!replace_import_slot(load_slot, (void *)hook_rs_load,
                              (void **)&g_rs_load_orig)) {
-        restore_import_slot(open_slot, (void *)hook_rs_open_lib,
-                            (void *)g_rs_open_lib_orig);
-        g_rs_open_lib_orig = NULL;
-        return;
-    }
-    if (!replace_import_slot(close_slot, (void *)hook_rs_close_lib,
-                             (void **)&g_rs_close_lib_orig)) {
-        restore_import_slot(load_slot, (void *)hook_rs_load,
-                            (void *)g_rs_load_orig);
-        restore_import_slot(open_slot, (void *)hook_rs_open_lib,
-                            (void *)g_rs_open_lib_orig);
-        g_rs_load_orig = NULL;
-        g_rs_open_lib_orig = NULL;
+        OutputDebugStringA("Parkan: pirate arrival toggle could not install the NGI32 resource hook.\n");
         return;
     }
     g_pirate_arrival_hooked = TRUE;
