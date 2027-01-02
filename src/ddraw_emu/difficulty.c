@@ -1034,18 +1034,12 @@ static void __cdecl walk3d_pickup_transfer_c(int item_id, uintptr_t edi_obj_plus
     if (g_walk3d_drop_base == 0)
         return;
 
-    FnCRand fn_rand     = (FnCRand)(g_walk3d_drop_base + WALK3D_RVA_RAND);
     FnWalkInvOp sub_lvl = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_SUB_LVL_INV);
     FnWalkInvOp add_plr = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_ADD_PLR_INV);
 
     if (item_id == 8) {
         int vanilla_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
-        int add_amt = vanilla_amt;
-        if (vanilla_amt > 0 && g_cfg.resource_drop != DIFFICULTY_DROP_DEFAULT_PCT) {
-            add_amt = scale_qty_stochastic(vanilla_amt, g_cfg.resource_drop, fn_rand);
-            if (add_amt < 1)
-                add_amt = 1;
-        }
+        int add_amt = predict_scaled_qty(vanilla_amt, g_cfg.resource_drop);
         g_walk3d_last_fuel_amt = add_amt;
 
         for (int i = 0; i < vanilla_amt; ++i)
