@@ -103,6 +103,9 @@ void          settings_menu_patch_font_glyph_color(void *font_ptr, BYTE ch, BYTE
 #define S_DIFF_WALK_IN   LSTR("\xCF\xEE\xEB\xF3\xF7\xE0\xE5\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Incoming Damage (On Foot)")
 #define S_DIFF_WALK_OUT  LSTR("\xCD\xE0\xED\xEE\xF1\xE8\xEC\xFB\xE9 \xF3\xF0\xEE\xED (\xEF\xE5\xF8\xE8\xE9)", "Outgoing Damage (On Foot)")
 #define S_DIFF_PIRATE_COUNT   LSTR("\xCA\xEE\xEB\xE8\xF7\xE5\xF1\xF2\xE2\xEE \xEF\xE8\xF0\xE0\xF2\xEE\xE2", "Pirate Count")
+#define S_DIFF_PIRATE_ARRIVAL LSTR("\xC7\xE0\xF1\xE0\xE4\xE0 \xEF\xE8\xF0\xE0\xF2\xEE\xE2 \xE2 \xED\xEE\xE2\xEE\xE9 \xF1\xE8\xF1\xF2\xE5\xEC\xE5", "Pirate Ambush in New System")
+#define S_TOGGLE_OFF          LSTR("\xC2\xFB\xEA\xEB", "Off")
+#define S_TOGGLE_ON           LSTR("\xC2\xEA\xEB", "On")
 #define S_DIFF_RES_DROP       LSTR("\xC2\xFB\xEF\xE0\xE4\xE5\xED\xE8\xE5 \xF0\xE5\xF1\xF3\xF0\xF1\xEE\xE2", "Resource Drops")
 #define S_DIFF_MISSION_REWARD LSTR("\xCD\xE0\xE3\xF0\xE0\xE4\xFB \xE7\xE0 \xEC\xE8\xF1\xF1\xE8\xE8", "Mission Rewards")
 #define S_CTRL_SPACE        LSTR("\xD3\xEF\xF0\xE0\xE2\xEB\xE5\xED\xE8\xE5 \xE2 \xEA\xEE\xF1\xEC\xEE\xF1\xE5", "Space Controls")
@@ -776,6 +779,8 @@ typedef struct {
     int step_px;
     int seg_w;
     const char *unit_fmt;
+    const char *off_text;
+    const char *on_text;
 } SliderSpec;
 
 typedef void (*FnSliderCommit)(const int *vals, int count);
@@ -924,11 +929,36 @@ static void update_slider_val(int *vals, int count, int idx, int next_val,
     }
 }
 
+static BOOL is_toggle_spec(const SliderSpec *spec)
+{
+    return spec->off_text && spec->on_text;
+}
+
 static void draw_slider_row(const NgiApi *ngi, void *svrt, int row_1based, int pct,
                             BOOL is_hovered, const SliderSpec *spec,
                             const SliderColors *cols)
 {
     int row_top = 113 + (row_1based - 1) * 17;
+    if (is_toggle_spec(spec)) {
+        int x0 = spec->x0;
+        int y0 = row_top + 2;
+        ngi->vrtRectangle(svrt, cols->border, x0, y0, x0 + 13, y0 + 11);
+        ngi->vrtRectangle(svrt, cols->bg, x0 + 1, y0 + 1, x0 + 12, y0 + 10);
+        if (pct)
+            ngi->vrtRectangle(svrt, is_hovered ? cols->fill_hov : cols->fill_norm,
+                              x0 + 3, y0 + 3, x0 + 10, y0 + 8);
+
+        const char *label = pct ? spec->on_text : spec->off_text;
+        int label_len = (int)strlen(label);
+        int label_width = measure_ngi_text(ngi,
+                                           is_hovered ? G_FONT_HI : G_FONT_NORM,
+                                           label, label_len);
+        ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
+                        label, label_len, x0 - label_width - 8,
+                        116 + (row_1based - 1) * 17);
+        return;
+    }
+
     ngi->vrtRectangle(svrt, cols->border, spec->x0 - 2, row_top + 2, spec->x1 + 2, row_top + 12);
     ngi->vrtRectangle(svrt, cols->bg,     spec->x0 - 1, row_top + 3, spec->x1 + 1, row_top + 11);
 
@@ -948,8 +978,8 @@ static void draw_slider_row(const NgiApi *ngi, void *svrt, int row_1based, int p
     int thumb_col = is_hovered ? cols->thumb_hov : cols->thumb_norm;
     ngi->vrtRectangle(svrt, thumb_col, thumb_x - 2, row_top + 1, thumb_x + 2, row_top + 13);
 
+    char pct_text[32];
     const char *fmt = (spec->unit_fmt && spec->unit_fmt[0]) ? spec->unit_fmt : "%3d%%";
-    char pct_text[16];
     _snprintf_s(pct_text, sizeof(pct_text), _TRUNCATE, fmt, pct);
     ngi->vrtTextOut(svrt, is_hovered ? G_FONT_HI : G_FONT_NORM,
                     pct_text, (int)strlen(pct_text),
@@ -995,7 +1025,10 @@ static void run_slider_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *s
             int crow = hit_test_wide_panel(mx, my, total_rows);
             if (crow >= 1 && crow <= slider_count) {
                 const SliderSpec *rs = row_specs[crow - 1];
-                if (mx >= rs->hit_x0 && mx <= rs->hit_x1) {
+                if (is_toggle_spec(rs)) {
+                    update_slider_val(vals, slider_count, crow - 1,
+                                      vals[crow - 1] ? 0 : 100, rs, commit);
+                } else if (mx >= rs->hit_x0 && mx <= rs->hit_x1) {
                     dragging_row = crow;
                     SetCapture(hwnd);
                     update_slider_val(vals, slider_count, crow - 1,
@@ -1042,8 +1075,12 @@ static void run_slider_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *s
                 int crow = hit_test_wide_panel(mx, my, total_rows);
                 if (crow >= 1 && crow <= slider_count) {
                     const SliderSpec *rs = row_specs[crow - 1];
-                    update_slider_val(vals, slider_count, crow - 1,
-                                      vals[crow - 1] - rs->step_pct, rs, commit);
+                    if (is_toggle_spec(rs))
+                        update_slider_val(vals, slider_count, crow - 1,
+                                          vals[crow - 1] ? 0 : 100, rs, commit);
+                    else
+                        update_slider_val(vals, slider_count, crow - 1,
+                                          vals[crow - 1] - rs->step_pct, rs, commit);
                 } else {
                     running = FALSE;
                 }
@@ -1052,9 +1089,10 @@ static void run_slider_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *s
                 int wdelta = (int)(short)HIWORD(msg.wParam);
                 if (hover >= 1 && hover <= slider_count && wdelta != 0) {
                     const SliderSpec *rs = row_specs[hover - 1];
-                    update_slider_val(vals, slider_count, hover - 1,
-                                      vals[hover - 1] + (wdelta > 0 ? rs->step_pct : -rs->step_pct),
-                                      rs, commit);
+                    int next = is_toggle_spec(rs)
+                               ? (wdelta > 0 ? 100 : 0)
+                               : vals[hover - 1] + (wdelta > 0 ? rs->step_pct : -rs->step_pct);
+                    update_slider_val(vals, slider_count, hover - 1, next, rs, commit);
                 }
             }
         }
@@ -1066,12 +1104,20 @@ static void run_slider_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *s
                     running = FALSE;
                     break;
                 } else if (kmsg.message == WM_KEYDOWN &&
-                           (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT)) {
+                           (kmsg.wParam == VK_LEFT || kmsg.wParam == VK_RIGHT ||
+                            kmsg.wParam == VK_SPACE || kmsg.wParam == VK_RETURN)) {
                     if (hover >= 1 && hover <= slider_count) {
                         const SliderSpec *rs = row_specs[hover - 1];
-                        int delta = (kmsg.wParam == VK_RIGHT) ? rs->step_pct : -rs->step_pct;
-                        update_slider_val(vals, slider_count, hover - 1,
-                                          vals[hover - 1] + delta, rs, commit);
+                        int next;
+                        if (is_toggle_spec(rs)) {
+                            next = (kmsg.wParam == VK_LEFT) ? 0 :
+                                   (kmsg.wParam == VK_RIGHT) ? 100 :
+                                   vals[hover - 1] ? 0 : 100;
+                        } else {
+                            int delta = (kmsg.wParam == VK_RIGHT) ? rs->step_pct : -rs->step_pct;
+                            next = vals[hover - 1] + delta;
+                        }
+                        update_slider_val(vals, slider_count, hover - 1, next, rs, commit);
                     }
                 }
             }
@@ -1133,7 +1179,7 @@ static void run_audio_submenu(const NgiApi *ngi, HWND hwnd, void **spr, void *sv
 
 static void commit_difficulty_vals(const int *vals, int count)
 {
-    if (count < 7)
+    if (count < 8)
         return;
     DifficultyConfig cfg;
     cfg.space_incoming = vals[0];
@@ -1141,8 +1187,9 @@ static void commit_difficulty_vals(const int *vals, int count)
     cfg.walk_incoming  = vals[2];
     cfg.walk_outgoing  = vals[3];
     cfg.pirate_count   = vals[4];
-    cfg.resource_drop  = vals[5];
-    cfg.mission_reward = vals[6];
+    cfg.pirate_arrival_enabled = vals[5] != 0;
+    cfg.resource_drop  = vals[6];
+    cfg.mission_reward = vals[7];
     difficulty_set(&cfg);
 }
 
@@ -1165,30 +1212,37 @@ static void run_difficulty_submenu(const NgiApi *ngi, HWND hwnd, void **spr, voi
         296, 476, 288, 484, 488,
         DIFFICULTY_MISSION_MIN_PCT, DIFFICULTY_MISSION_MAX_PCT, DIFFICULTY_MISSION_STEP_PCT, 4, 2
     };
-    static const SliderSpec *const row_specs[7] = {
-        &dmg_spec, &dmg_spec, &dmg_spec, &dmg_spec, &pirate_spec, &drop_spec, &mission_spec
+    const SliderSpec pirate_arrival_spec = {
+        494, 514, 484, 544, 488,
+        0, 100, 100, 36, 30, NULL, S_TOGGLE_OFF, S_TOGGLE_ON
     };
-    const char *rows[7] = {
+    const SliderSpec *const row_specs[8] = {
+        &dmg_spec, &dmg_spec, &dmg_spec, &dmg_spec, &pirate_spec,
+        &pirate_arrival_spec, &drop_spec, &mission_spec
+    };
+    const char *rows[8] = {
         S_DIFF_SPACE_IN,
         S_DIFF_SPACE_OUT,
         S_DIFF_WALK_IN,
         S_DIFF_WALK_OUT,
         S_DIFF_PIRATE_COUNT,
+        S_DIFF_PIRATE_ARRIVAL,
         S_DIFF_RES_DROP,
         S_DIFF_MISSION_REWARD
     };
     DifficultyConfig cur;
     difficulty_get(&cur);
-    int vals[7] = {
+    int vals[8] = {
         cur.space_incoming,
         cur.space_outgoing,
         cur.walk_incoming,
         cur.walk_outgoing,
         cur.pirate_count,
+        cur.pirate_arrival_enabled ? 100 : 0,
         cur.resource_drop,
         cur.mission_reward
     };
-    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, rows, 7,
+    run_slider_submenu(ngi, hwnd, spr, svrt, S_CAT_DIFFICULTY, rows, 8,
                        vals, row_specs, commit_difficulty_vals, pmx, pmy, panim);
 }
 
