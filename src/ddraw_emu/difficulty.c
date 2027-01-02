@@ -17,7 +17,7 @@
  *      - PARKAN.EXE 0x0042FB37:   контейнеры с уничтоженных кораблей (id 0..12, без квестов >= 13)
  *      - WALK3D.DLL base+0x27E01: случайный спавн ящиков с боеприпасами (0x1A..0x1C)
  *      - WALK3D.DLL base+0x1300A / 0x12DC4 / 0xCF15 / 0xC6C9 / 0xC7A3:
- *        выпадение «Обломков робота» (id 7) с роботов и подбор «Топлива» (id 8, кроме колонии игрока)
+ *        выпадение «Обломков робота» (id 7) с роботов и подбор «Топлива» (id 8)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -137,6 +137,11 @@ static int g_walk3d_robot_drop_qty[WALK3D_MAX_ROBOTS];
 static int g_walk3d_pickup_qty[WALK3D_MAX_OBJS];
 static int g_walk3d_pending_drop_qty = 0;
 static int g_walk3d_last_fuel_amt    = 0;
+static int g_walk3d_fuel_raw_amt     = 0;
+static int g_walk3d_fuel_scaled_amt  = 0;
+static BOOL g_walk3d_fuel_amount_valid = FALSE;
+
+static void install_walk3d_drop_hooks(void);
 
 static void init_ini_path(void)
 {
@@ -211,6 +216,14 @@ static int scale_qty_stochastic(int raw_qty, int pct, FnCRand fn_rand)
     return out;
 }
 
+static int predict_scaled_qty(int raw_qty, int pct)
+{
+    if (raw_qty <= 0 || pct == DIFFICULTY_DROP_DEFAULT_PCT)
+        return raw_qty;
+    int scaled = (raw_qty * pct + 50) / 100;
+    return scaled > 0 ? scaled : 1;
+}
+
 static BOOL verify_code_bytes(const void *addr, const BYTE *expected, size_t len)
 {
     MEMORY_BASIC_INFORMATION mbi;
@@ -228,6 +241,35 @@ static BOOL write_code_bytes(void *addr, const void *data, size_t len)
     VirtualProtect(addr, len, old_prot, &old_prot);
     FlushInstructionCache(GetCurrentProcess(), addr, len);
     return TRUE;
+}
+
+static void __cdecl walk3d_update_fuel_display_amount_c(void)
+{
+    if (g_walk3d_drop_base == 0)
+        return;
+
+    volatile int *fuel_amt = (volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+    int current_amt = *fuel_amt;
+    if (!g_walk3d_fuel_amount_valid) {
+        g_walk3d_fuel_raw_amt = current_amt;
+        g_walk3d_fuel_amount_valid = TRUE;
+    }
+
+    g_walk3d_fuel_scaled_amt = predict_scaled_qty(g_walk3d_fuel_raw_amt, g_cfg.resource_drop);
+    *fuel_amt = g_walk3d_fuel_scaled_amt;
+    g_walk3d_last_fuel_amt = g_walk3d_fuel_scaled_amt;
+}
+
+void difficulty_walk3d_on_level_init(void)
+{
+    if (g_walk3d_drop_base == 0)
+        install_walk3d_drop_hooks();
+    if (g_walk3d_drop_base == 0)
+        return;
+
+    g_walk3d_fuel_raw_amt = *(const volatile int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
+    g_walk3d_fuel_amount_valid = TRUE;
+    walk3d_update_fuel_display_amount_c();
 }
 
 /* ==================== Космос (PARKAN.EXE) ==================== */
@@ -998,27 +1040,33 @@ static __declspec(naked) void walk3d_record_spawn_slot_jul97_thunk(void)
     }
 }
 
+static __declspec(naked) void walk3d_hud_fuel_thunk(void)
+{
+    __asm {
+        pushfd
+        push eax
+        push edx
+        call walk3d_update_fuel_display_amount_c
+        pop  edx
+        pop  eax
+        popfd
+        mov  ecx, dword ptr [g_walk3d_last_fuel_amt]
+        ret
+    }
+}
+
 static void __cdecl walk3d_pickup_transfer_c(int item_id, uintptr_t edi_obj_plus_8c)
 {
     if (g_walk3d_drop_base == 0)
         return;
 
-    FnCRand fn_rand     = (FnCRand)(g_walk3d_drop_base + WALK3D_RVA_RAND);
     FnWalkInvOp sub_lvl = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_SUB_LVL_INV);
     FnWalkInvOp add_plr = (FnWalkInvOp)(g_walk3d_drop_base + WALK3D_RVA_ADD_PLR_INV);
 
     if (item_id == 8) {
-        int vanilla_amt = *(const int *)(g_walk3d_drop_base + WALK3D_RVA_FUEL_UNIT);
-        int add_amt = vanilla_amt;
-        uintptr_t shared = *(const uintptr_t *)(g_walk3d_drop_base + WALK3D_RVA_SHARED_PTR);
-        int faction = shared ? *(const int *)(shared + 0x28u) : -1;
-
-        /* На собственной колонии игрока (faction == 7) топливо не масштабируем */
-        if (faction != 7 && vanilla_amt > 0 && g_cfg.resource_drop != DIFFICULTY_DROP_DEFAULT_PCT) {
-            add_amt = scale_qty_stochastic(vanilla_amt, g_cfg.resource_drop, fn_rand);
-            if (add_amt < 1)
-                add_amt = 1;
-        }
+        walk3d_update_fuel_display_amount_c();
+        int vanilla_amt = g_walk3d_fuel_raw_amt;
+        int add_amt = predict_scaled_qty(vanilla_amt, g_cfg.resource_drop);
         g_walk3d_last_fuel_amt = add_amt;
 
         for (int i = 0; i < vanilla_amt; ++i)
@@ -1139,7 +1187,10 @@ static void install_walk3d_drop_hooks(void)
         g_walk3d_robot_drop_qty[i] = -1;
     memset(g_walk3d_pickup_qty, 0, sizeof(g_walk3d_pickup_qty));
     g_walk3d_pending_drop_qty = 0;
-    g_walk3d_last_fuel_amt    = *(const int *)(base + WALK3D_RVA_FUEL_UNIT);
+    g_walk3d_last_fuel_amt    = 0;
+    g_walk3d_fuel_raw_amt     = 0;
+    g_walk3d_fuel_scaled_amt  = 0;
+    g_walk3d_fuel_amount_valid = FALSE;
     g_walk3d_drop_base        = base;
 
     BYTE patch_ammo[20];
@@ -1182,9 +1233,10 @@ static void install_walk3d_drop_hooks(void)
     patch_pickup[7] = 0x83; patch_pickup[8] = 0xC4; patch_pickup[9] = 0x08;
 
     BYTE patch_hud_fuel[6];
-    uintptr_t p_last_fuel = (uintptr_t)&g_walk3d_last_fuel_amt;
-    patch_hud_fuel[0] = 0x8B; patch_hud_fuel[1] = 0x0D;
-    memcpy(patch_hud_fuel + 2, &p_last_fuel, sizeof(p_last_fuel));
+    patch_hud_fuel[0] = 0xE8;
+    rel = (int32_t)((uintptr_t)walk3d_hud_fuel_thunk - (uintptr_t)(p_hud_fuel + 5));
+    memcpy(patch_hud_fuel + 1, &rel, sizeof(rel));
+    patch_hud_fuel[5] = 0x90;
 
     if (write_code_bytes(p_ammo, patch_ammo, sizeof(patch_ammo)) &&
         write_code_bytes(p_rob_inv, patch_rob_inv, sizeof(patch_rob_inv)) &&
@@ -1485,6 +1537,9 @@ void difficulty_set(const DifficultyConfig *cfg)
 
     g_cfg = next;
     save_config_to_ini(&g_cfg);
+
+    if (g_walk3d_fuel_amount_valid)
+        walk3d_update_fuel_display_amount_c();
 
     if (mission_changed)
         refresh_active_mission_reward();
