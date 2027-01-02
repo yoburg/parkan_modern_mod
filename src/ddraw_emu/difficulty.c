@@ -85,7 +85,6 @@
 #define PARKAN_ADDR_M_FMT_C4       PV(0x0041D119u)
 #define PARKAN_ADDR_M_FMT_C5       PV(0x0041D231u)
 #define PARKAN_ADDR_M_FMT_C6       PV(0x0041D3EAu)
-#define PARKAN_IAT_RSLOAD          PV(0x004451E0u)
 
 typedef int (__cdecl *FnSpacePlayerDamage)(int dmg);
 typedef int (__cdecl *FnSpaceEntityDamage)(int target_idx, int dmg);
@@ -248,6 +247,82 @@ static BOOL write_code_bytes(void *addr, const void *data, size_t len)
     return TRUE;
 }
 
+static void **find_ngi_import_slot(HMODULE module, const char *function_name)
+{
+    if (!module || !function_name)
+        return NULL;
+
+    BYTE *base = (BYTE *)module;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return NULL;
+
+    IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+        return NULL;
+
+    DWORD import_rva =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!import_rva)
+        return NULL;
+
+    HMODULE ngi = GetModuleHandleA("NGI32.DLL");
+    if (!ngi)
+        ngi = GetModuleHandleA("ngi32.dll");
+    FARPROC expected = ngi ? GetProcAddress(ngi, function_name) : NULL;
+    if (!expected)
+        return NULL;
+
+    IMAGE_IMPORT_DESCRIPTOR *desc =
+        (IMAGE_IMPORT_DESCRIPTOR *)(base + import_rva);
+    for (; desc->Name; ++desc) {
+        const char *dll_name = (const char *)(base + desc->Name);
+        if (_stricmp(dll_name, "NGI32.DLL") != 0)
+            continue;
+
+        IMAGE_THUNK_DATA32 *iat = (IMAGE_THUNK_DATA32 *)(base + desc->FirstThunk);
+        if (!desc->OriginalFirstThunk) {
+            for (; iat->u1.Function; ++iat) {
+                if ((FARPROC)(uintptr_t)iat->u1.Function == expected)
+                    return (void **)&iat->u1.Function;
+            }
+            continue;
+        }
+
+        IMAGE_THUNK_DATA32 *imports =
+            (IMAGE_THUNK_DATA32 *)(base + desc->OriginalFirstThunk);
+        for (; iat->u1.Function; ++iat, ++imports) {
+            if (IMAGE_SNAP_BY_ORDINAL32(imports->u1.Ordinal)) {
+                LPCSTR ordinal = (LPCSTR)(uintptr_t)IMAGE_ORDINAL32(imports->u1.Ordinal);
+                if (GetProcAddress(ngi, ordinal) == expected)
+                    return (void **)&iat->u1.Function;
+            } else {
+                IMAGE_IMPORT_BY_NAME *import_name =
+                    (IMAGE_IMPORT_BY_NAME *)(base + imports->u1.AddressOfData);
+                if (strcmp((const char *)import_name->Name, function_name) == 0)
+                    return (void **)&iat->u1.Function;
+            }
+        }
+    }
+    return NULL;
+}
+
+static BOOL replace_import_slot(void **slot, void *replacement, void **original)
+{
+    if (!slot || !*slot || !replacement || !original)
+        return FALSE;
+
+    DWORD old_protect = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old_protect))
+        return FALSE;
+    *original = *slot;
+    *slot = replacement;
+    VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
+    return TRUE;
+}
+
 static size_t readable_range_size(const void *ptr, size_t limit)
 {
     MEMORY_BASIC_INFORMATION mbi;
@@ -374,19 +449,21 @@ static void * __stdcall hook_rs_load(void *lib, int index)
 
 static void install_pirate_arrival_hooks(void)
 {
-    void **slot = (void **)PARKAN_IAT_RSLOAD;
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!slot || !VirtualQuery(slot, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
-        return;
-    if (*slot == (void *)hook_rs_load)
+    if (g_rs_load_orig)
         return;
 
-    DWORD old_protect = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old_protect))
+    void **slot = find_ngi_import_slot(GetModuleHandleA(NULL), "rsLoad");
+    if (!slot || *slot == (void *)hook_rs_load) {
+        OutputDebugStringA("Parkan: could not resolve the NGI32 rsLoad import.\n");
         return;
-    g_rs_load_orig = (FnRsLoad)*slot;
-    *slot = (void *)hook_rs_load;
-    VirtualProtect(slot, sizeof(*slot), old_protect, &old_protect);
+    }
+
+    void *original = NULL;
+    if (!replace_import_slot(slot, (void *)hook_rs_load, &original)) {
+        OutputDebugStringA("Parkan: could not install the NGI32 rsLoad hook.\n");
+        return;
+    }
+    g_rs_load_orig = (FnRsLoad)original;
 }
 
 static void __cdecl walk3d_update_fuel_display_amount_c(void)
